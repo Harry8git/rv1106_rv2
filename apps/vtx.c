@@ -30,6 +30,16 @@
 #include <linux/videodev2.h>
 #include <linux/usb/ch9.h>
 #include <linux/usb/functionfs.h>
+#include <linux/dma-buf.h>
+
+#ifndef BIT_ULL
+#define BIT_ULL(nr) (1ULL << (nr))
+#endif
+#ifndef _BITULL
+#define _BITULL(nr) (1ULL << (nr))
+#endif
+#include "linux/rk-isp32-config.h"
+#include "isp32_imx462_blob.h"
 
 #include <rockchip/rk_mpi.h>
 #include <rockchip/rk_mpi_cmd.h>
@@ -89,6 +99,16 @@ typedef struct {
 
     atomic_bool     streaming;
     atomic_bool     want_paused;
+    int                          params_fd;
+    struct isp32_isp_params_cfg *params_buf;
+    size_t                       params_buf_len;
+
+    int                          stats_fd;
+    void                        *stats_maps[3];
+    size_t                       stats_lens[3];
+    int                          stats_cnt;
+    pthread_mutex_t              isp_lock;
+    atomic_bool                  ae_reinit;
 } VtxContext;
 
 struct aio_old_timespec {
@@ -314,23 +334,349 @@ static int open_vtx_endpoint(VtxContext *ctx) {
     return 0;
 }
 
+/*
+ * Adjust static ISP colors / white balance / saturation here before queuing
+ * parameters to /dev/video21. Values start from your captured IMX462 IQ defaults.
+ */
+static void isp_apply_color_tweaks(struct isp32_isp_params_cfg *cfg) {
+    /*
+     * 1. WHITE BALANCE (RGB Gains in Q8 fixed-point: 256 = 1.0x, 512 = 2.0x)
+     *    - Image too yellow/warm  -> increase gain0_blue / awb1_gain_b (or lower *_red)
+     *    - Image too blue/cold    -> increase gain0_red  / awb1_gain_r
+     *    - Image too green        -> increase both *_red and *_blue slightly
+     *    - Image too pink/magenta -> increase *_green_r and *_green_b
+     *
+     * Example (+10% blue, -5% red):
+     *   cfg->others.awb_gain_cfg.gain0_blue  = (cfg->others.awb_gain_cfg.gain0_blue  * 110) / 100;
+     *   cfg->others.awb_gain_cfg.awb1_gain_b = (cfg->others.awb_gain_cfg.awb1_gain_b * 110) / 100;
+     *   cfg->others.awb_gain_cfg.gain0_red   = (cfg->others.awb_gain_cfg.gain0_red   * 95) / 100;
+     *   cfg->others.awb_gain_cfg.awb1_gain_r = (cfg->others.awb_gain_cfg.awb1_gain_r * 95) / 100;
+     */
+
+    /*
+     * 2. COLOR CORRECTION MATRIX (cfg->others.ccm_cfg)
+     *    3x3 matrix mapping sensor RGB -> sRGB:
+     *      R_out = coeff0_r*R + coeff1_r*G + coeff2_r*B + offset_r
+     *      G_out = coeff0_g*R + coeff1_g*G + coeff2_g*B + offset_g
+     *      B_out = coeff0_b*R + coeff1_b*G + coeff2_b*B + offset_b
+     *    (Diagonals ~1024 = 1.0; increasing diagonals while decreasing off-diagonals boosts saturation.)
+     */
+
+    /* Midpoint WB gains (between yellow-green 262/256 and pink 496/512) */
+    cfg->others.awb_gain_cfg.gain0_red     = 365;
+    cfg->others.awb_gain_cfg.gain0_green_r = 256;
+    cfg->others.awb_gain_cfg.gain0_green_b = 256;
+    cfg->others.awb_gain_cfg.gain0_blue    = 395;
+    cfg->others.awb_gain_cfg.gain1_red     = 365;
+    cfg->others.awb_gain_cfg.gain1_green_r = 256;
+    cfg->others.awb_gain_cfg.gain1_green_b = 256;
+    cfg->others.awb_gain_cfg.gain1_blue    = 395;
+    cfg->others.awb_gain_cfg.gain2_red     = 365;
+    cfg->others.awb_gain_cfg.gain2_green_r = 256;
+    cfg->others.awb_gain_cfg.gain2_green_b = 256;
+    cfg->others.awb_gain_cfg.gain2_blue    = 395;
+    cfg->others.awb_gain_cfg.awb1_gain_r   = 365;
+    cfg->others.awb_gain_cfg.awb1_gain_gr  = 256;
+    cfg->others.awb_gain_cfg.awb1_gain_gb  = 256;
+    cfg->others.awb_gain_cfg.awb1_gain_b   = 395;
+
+    /*
+     * 3. COLOR PROCESSING (cfg->others.cproc_cfg: 0..255, 128 = 1.0x neutral)
+     *    - sat:        saturation (128 = normal, 165 = +30% vivid, 192 = +50%)
+     *    - contrast:   contrast   (128 = normal)
+     *    - brightness: brightness (128 = normal)
+     *    - hue:        hue shift  (128 = normal)
+     */
+    if (cfg->others.cproc_cfg.sat < 128) {
+        cfg->others.cproc_cfg.sat = 165;
+    } else {
+        int s = (cfg->others.cproc_cfg.sat * 130) / 100;
+        cfg->others.cproc_cfg.sat = (uint8_t)(s > 220 ? 220 : s);
+    }
+
+    fprintf(stderr, "[isp] Init params: ens=0x%llx bls=(%d,%d,%d,%d) awb0=(r:%u gr:%u gb:%u b:%u) ccm_diag=(%d,%d,%d) cproc=(br:%u con:%u sat:%u hue:%u)\n",
+            (unsigned long long)cfg->module_ens,
+            cfg->others.bls_cfg.fixed_val.r, cfg->others.bls_cfg.fixed_val.gr,
+            cfg->others.bls_cfg.fixed_val.gb, cfg->others.bls_cfg.fixed_val.b,
+            cfg->others.awb_gain_cfg.gain0_red, cfg->others.awb_gain_cfg.gain0_green_r,
+            cfg->others.awb_gain_cfg.gain0_green_b, cfg->others.awb_gain_cfg.gain0_blue,
+            cfg->others.ccm_cfg.coeff0_r, cfg->others.ccm_cfg.coeff1_g, cfg->others.ccm_cfg.coeff2_b,
+            cfg->others.cproc_cfg.brightness, cfg->others.cproc_cfg.contrast,
+            cfg->others.cproc_cfg.sat, cfg->others.cproc_cfg.hue);
+}
+
+static void isp_fill_and_queue_params(VtxContext *ctx) {
+    if (ctx->params_fd < 0 || !ctx->params_buf) return;
+    if (sizeof(k_isp32_imx462_blob) == sizeof(*ctx->params_buf)) {
+        memcpy(ctx->params_buf, k_isp32_imx462_blob, sizeof(*ctx->params_buf));
+    }
+    ctx->params_buf->module_ens       |= 0x1bfc0ffc472bULL;
+    ctx->params_buf->module_ens       &= ~ISP32_MODULE_BAY3D;
+    ctx->params_buf->module_en_update  = ctx->params_buf->module_ens | ISP32_MODULE_BAY3D;
+    ctx->params_buf->module_cfg_update = ctx->params_buf->module_ens;
+    ctx->params_buf->frame_id          = 0;
+    isp_apply_color_tweaks(ctx->params_buf);
+
+    struct v4l2_buffer b;
+    memset(&b, 0, sizeof(b));
+    b.type      = V4L2_BUF_TYPE_META_OUTPUT;
+    b.memory    = V4L2_MEMORY_MMAP;
+    b.index     = 0;
+    b.bytesused = sizeof(*ctx->params_buf);
+    if (xioctl(ctx->params_fd, VIDIOC_QBUF, &b) < 0) {
+        fprintf(stderr, "[isp] params QBUF failed: %s\n", strerror(errno));
+    }
+}
+
+static void isp_start_devices(VtxContext *ctx) {
+    /* 1. Open and configure /dev/video21 (rkisp-input-params) */
+    ctx->params_fd = open("/dev/video21", O_RDWR | O_NONBLOCK);
+    if (ctx->params_fd >= 0) {
+        struct v4l2_requestbuffers req = {
+            .count = 1, .type = V4L2_BUF_TYPE_META_OUTPUT, .memory = V4L2_MEMORY_MMAP
+        };
+        if (xioctl(ctx->params_fd, VIDIOC_REQBUFS, &req) == 0 && req.count >= 1) {
+            struct v4l2_buffer b = {
+                .type = V4L2_BUF_TYPE_META_OUTPUT, .memory = V4L2_MEMORY_MMAP, .index = 0
+            };
+            if (xioctl(ctx->params_fd, VIDIOC_QUERYBUF, &b) == 0) {
+                void *m = mmap(NULL, b.length, PROT_READ | PROT_WRITE, MAP_SHARED,
+                               ctx->params_fd, b.m.offset);
+                if (m != MAP_FAILED) {
+                    ctx->params_buf     = (struct isp32_isp_params_cfg *)m;
+                    ctx->params_buf_len = b.length;
+                    isp_fill_and_queue_params(ctx);
+                    enum v4l2_buf_type t = V4L2_BUF_TYPE_META_OUTPUT;
+                    if (xioctl(ctx->params_fd, VIDIOC_STREAMON, &t) < 0) {
+                        fprintf(stderr, "[isp] params STREAMON failed: %s\n", strerror(errno));
+                    }
+                }
+            }
+        }
+    } else {
+        fprintf(stderr, "[isp] Warning: cannot open /dev/video21: %s\n", strerror(errno));
+    }
+
+    /* 2. Open and start /dev/video20 (rkisp-statistics) for zero-latency hardware AE */
+    ctx->stats_fd = open("/dev/video20", O_RDWR | O_NONBLOCK);
+    if (ctx->stats_fd >= 0) {
+        struct v4l2_requestbuffers req = {
+            .count = 3, .type = V4L2_BUF_TYPE_META_CAPTURE, .memory = V4L2_MEMORY_MMAP
+        };
+        if (xioctl(ctx->stats_fd, VIDIOC_REQBUFS, &req) == 0 && req.count >= 1) {
+            ctx->stats_cnt = (req.count > 3) ? 3 : (int)req.count;
+            for (int i = 0; i < ctx->stats_cnt; i++) {
+                struct v4l2_buffer b = {
+                    .type = V4L2_BUF_TYPE_META_CAPTURE, .memory = V4L2_MEMORY_MMAP, .index = (uint32_t)i
+                };
+                if (xioctl(ctx->stats_fd, VIDIOC_QUERYBUF, &b) == 0) {
+                    void *m = mmap(NULL, b.length, PROT_READ | PROT_WRITE, MAP_SHARED,
+                                   ctx->stats_fd, b.m.offset);
+                    if (m != MAP_FAILED) {
+                        ctx->stats_maps[i] = m;
+                        ctx->stats_lens[i] = b.length;
+                        xioctl(ctx->stats_fd, VIDIOC_QBUF, &b);
+                    }
+                }
+            }
+            enum v4l2_buf_type t = V4L2_BUF_TYPE_META_CAPTURE;
+            if (xioctl(ctx->stats_fd, VIDIOC_STREAMON, &t) < 0) {
+                fprintf(stderr, "[isp] stats STREAMON failed: %s\n", strerror(errno));
+            }
+        }
+    } else {
+        fprintf(stderr, "[isp] Warning: cannot open /dev/video20: %s\n", strerror(errno));
+    }
+}
+
+static void isp_stop_devices_unlocked(VtxContext *ctx) {
+    if (ctx->params_fd >= 0) {
+        enum v4l2_buf_type t = V4L2_BUF_TYPE_META_OUTPUT;
+        xioctl(ctx->params_fd, VIDIOC_STREAMOFF, &t);
+    }
+    if (ctx->stats_fd >= 0) {
+        enum v4l2_buf_type t = V4L2_BUF_TYPE_META_CAPTURE;
+        xioctl(ctx->stats_fd, VIDIOC_STREAMOFF, &t);
+    }
+    if (ctx->params_buf && ctx->params_buf_len) {
+        munmap(ctx->params_buf, ctx->params_buf_len);
+        ctx->params_buf = NULL;
+        ctx->params_buf_len = 0;
+    }
+    if (ctx->params_fd >= 0) { close(ctx->params_fd); ctx->params_fd = -1; }
+    for (int i = 0; i < ctx->stats_cnt; i++) {
+        if (ctx->stats_maps[i]) {
+            munmap(ctx->stats_maps[i], ctx->stats_lens[i]);
+            ctx->stats_maps[i] = NULL;
+            ctx->stats_lens[i] = 0;
+        }
+    }
+    ctx->stats_cnt = 0;
+    if (ctx->stats_fd >= 0) { close(ctx->stats_fd); ctx->stats_fd = -1; }
+}
+
+static void isp_pause_devices(VtxContext *ctx) {
+    pthread_mutex_lock(&ctx->isp_lock);
+    isp_stop_devices_unlocked(ctx);
+    pthread_mutex_unlock(&ctx->isp_lock);
+}
+
+static void isp_resume_devices(VtxContext *ctx) {
+    pthread_mutex_lock(&ctx->isp_lock);
+    isp_stop_devices_unlocked(ctx);
+    isp_start_devices(ctx);
+    atomic_store_explicit(&ctx->ae_reinit, true, memory_order_relaxed);
+    pthread_mutex_unlock(&ctx->isp_lock);
+}
+
+static void isp_stop_devices(VtxContext *ctx) {
+    pthread_mutex_lock(&ctx->isp_lock);
+    isp_stop_devices_unlocked(ctx);
+    pthread_mutex_unlock(&ctx->isp_lock);
+}
+
 static void configure_sensor_exposure(void) {
     int fd = open("/dev/v4l-subdev2", O_RDWR);
-    if (fd < 0) {
-        fprintf(stderr, "Warning: Could not open /dev/v4l-subdev2: %s\n", strerror(errno));
+    if (fd < 0) return;
+    struct v4l2_control ctrl = { .id = V4L2_CID_EXPOSURE, .value = 0 };
+    int ret_get = ioctl(fd, VIDIOC_G_CTRL, &ctrl);
+    close(fd);
+    fprintf(stderr, "[sensor-diag] Active exposure=%d (ret=%d)\n", ctrl.value, ret_get);
+}
+
+static void ae_stats_step(VtxContext *ctx) {
+    static int s_exp = -1, s_gain = -1, s_diag = 0;
+    if (pthread_mutex_trylock(&ctx->isp_lock) != 0) return;
+    if (ctx->stats_fd < 0) {
+        pthread_mutex_unlock(&ctx->isp_lock);
+        return;
+    }
+    if (atomic_exchange_explicit(&ctx->ae_reinit, false, memory_order_relaxed)) {
+        s_exp = -1;
+        s_gain = -1;
+    }
+
+    int got = -1;
+    struct v4l2_buffer b;
+    memset(&b, 0, sizeof(b));
+    b.type = V4L2_BUF_TYPE_META_CAPTURE;
+    b.memory = V4L2_MEMORY_MMAP;
+
+    while (xioctl(ctx->stats_fd, VIDIOC_DQBUF, &b) == 0) {
+        if (got >= 0) {
+            struct v4l2_buffer qb = {
+                .type = V4L2_BUF_TYPE_META_CAPTURE, .memory = V4L2_MEMORY_MMAP, .index = (uint32_t)got
+            };
+            xioctl(ctx->stats_fd, VIDIOC_QBUF, &qb);
+        }
+        got = (int)b.index;
+        memset(&b, 0, sizeof(b));
+        b.type = V4L2_BUF_TYPE_META_CAPTURE;
+        b.memory = V4L2_MEMORY_MMAP;
+    }
+    if (got < 0 || got >= ctx->stats_cnt || !ctx->stats_maps[got]) {
+        pthread_mutex_unlock(&ctx->isp_lock);
         return;
     }
 
-    struct v4l2_control ctrl = { .id = V4L2_CID_EXPOSURE, .value = 250 };
-    int ret_exp = ioctl(fd, VIDIOC_S_CTRL, &ctrl);
+    const struct rkisp32_lite_stat_buffer *st =
+        (const struct rkisp32_lite_stat_buffer *)ctx->stats_maps[got];
+    uint32_t meas_type = st->meas_type;
 
-    memset(&ctrl, 0, sizeof(ctrl));
-    ctrl.id = V4L2_CID_EXPOSURE;
-    int ret_get = ioctl(fd, VIDIOC_G_CTRL, &ctrl);
+    /* Average center 9x9 blocks of 15x15 RAWAE3 hardware grid */
+    uint64_t sum_r = 0, sum_g = 0, sum_b = 0;
+    int cnt = 0;
+    for (int r = 3; r <= 11; r++) {
+        for (int c = 3; c <= 11; c++) {
+            int idx = r * 15 + c;
+            sum_r += st->params.rawae3.data[idx].channelr_xy;
+            sum_g += st->params.rawae3.data[idx].channelg_xy;
+            sum_b += st->params.rawae3.data[idx].channelb_xy;
+            cnt++;
+        }
+    }
 
-    close(fd);
-    fprintf(stderr, "[sensor-diag] Set exposure ret=%d, readback active exposure=%d (ret=%d)\n",
-            ret_exp, ctrl.value, ret_get);
+    struct v4l2_buffer qb = {
+        .type = V4L2_BUF_TYPE_META_CAPTURE, .memory = V4L2_MEMORY_MMAP, .index = (uint32_t)got
+    };
+    xioctl(ctx->stats_fd, VIDIOC_QBUF, &qb);
+    pthread_mutex_unlock(&ctx->isp_lock);
+    if (cnt == 0 || meas_type == 0) return;
+
+    int avg_r = (int)(sum_r / (uint64_t)cnt);
+    int avg_g = (int)(sum_g / (uint64_t)cnt);
+    int avg_b = (int)(sum_b / (uint64_t)cnt);
+    if (avg_r == 0 && avg_g == 0 && avg_b == 0) return;
+
+    if (s_exp < 0 || s_gain < 0) {
+        int fd = open("/dev/v4l-subdev2", O_RDWR);
+        if (fd < 0) return;
+        struct v4l2_control c1 = { .id = V4L2_CID_EXPOSURE, .value = 0 };
+        struct v4l2_control c2 = { .id = V4L2_CID_ANALOGUE_GAIN, .value = 0 };
+        s_exp  = (ioctl(fd, VIDIOC_G_CTRL, &c1) == 0) ? c1.value : 500;
+        s_gain = (ioctl(fd, VIDIOC_G_CTRL, &c2) == 0) ? c2.value : 0;
+        close(fd);
+        if (s_exp < 1) s_exp = 1; else if (s_exp > 1120) s_exp = 1120;
+        if (s_gain < 0) s_gain = 0; else if (s_gain > 90) s_gain = 90;
+    }
+
+    /* 16-bit linear Bayer target (~20000 out of 65535 -> well-exposed after gamma) */
+    int luma = (avg_r + avg_g + avg_b) / 3;
+    if ((s_diag++ % 30) == 0) {
+        fprintf(stderr, "[ae-diag] rawae3=(r:%d g:%d b:%d luma:%d) exp=%d gain=%d\n",
+                avg_r, avg_g, avg_b, luma, s_exp, s_gain);
+    }
+
+    const int target = 20000;
+    if (luma >= 16500 && luma <= 24000) return; // deadband: no flicker
+
+    int next_exp = s_exp, next_gain = s_gain;
+    int err_pct = ((target - luma) * 100) / target;
+
+    if (luma > 24000) {
+        if (err_pct < -35) err_pct = -35;
+        if (s_gain > 0) {
+            int dg = (err_pct * 16) / 100;
+            if (dg >= 0) dg = -1;
+            if (dg < -6) dg = -6;
+            next_gain = s_gain + dg;
+            if (next_gain < 0) next_gain = 0;
+        } else {
+            int step_pct = (err_pct * 35) / 100;
+            next_exp = s_exp + (s_exp * step_pct) / 100;
+            if (next_exp >= s_exp) next_exp = s_exp - 1;
+            if (next_exp < 1) next_exp = 1;
+        }
+    } else { // luma < 7500
+        if (err_pct > 50) err_pct = 50;
+        if (s_exp < 1120) {
+            int step_pct = (err_pct * 35) / 100;
+            next_exp = s_exp + (s_exp * step_pct) / 100;
+            if (next_exp <= s_exp) next_exp = s_exp + 1;
+            if (next_exp > 1120) next_exp = 1120;
+        } else {
+            int dg = (err_pct * 14) / 100;
+            if (dg <= 0) dg = 1;
+            if (dg > 6) dg = 6;
+            next_gain = s_gain + dg;
+            if (next_gain > 90) next_gain = 90;
+        }
+    }
+
+    if (next_exp != s_exp || next_gain != s_gain) {
+        int fd = open("/dev/v4l-subdev2", O_RDWR);
+        if (fd >= 0) {
+            if (next_exp != s_exp) {
+                struct v4l2_control c = { .id = V4L2_CID_EXPOSURE, .value = next_exp };
+                if (ioctl(fd, VIDIOC_S_CTRL, &c) == 0) s_exp = next_exp;
+            }
+            if (next_gain != s_gain) {
+                struct v4l2_control c = { .id = V4L2_CID_ANALOGUE_GAIN, .value = next_gain };
+                if (ioctl(fd, VIDIOC_S_CTRL, &c) == 0) s_gain = next_gain;
+            }
+            close(fd);
+        }
+    }
 }
 
 /* ----------------------------------------------------------------------------
@@ -357,6 +703,7 @@ static void *vtx_stream_thread(void *arg) {
     bool first_frame = true;
     bool is_paused = false;
     bool force_idr_hdr = false;
+    int  warmup_left = 4;
 
     while (!atomic_load(&quit) && atomic_load(&ctx->streaming)) {
         bool want_pause = atomic_load(&ctx->want_paused);
@@ -366,6 +713,7 @@ static void *vtx_stream_thread(void *arg) {
             if (xioctl(ctx->v4l2_fd, VIDIOC_STREAMOFF, &vtype) < 0) {
                 fprintf(stderr, "[vtx] Pause STREAMOFF failed: %s\n", strerror(errno));
             }
+            isp_pause_devices(ctx);
             is_paused = true;
             first_frame = true;
             continue;
@@ -378,6 +726,7 @@ static void *vtx_stream_thread(void *arg) {
                 }
             }
             configure_sensor_exposure();
+            isp_resume_devices(ctx);
             enum v4l2_buf_type vtype = ctx->buf_type;
             if (xioctl(ctx->v4l2_fd, VIDIOC_STREAMON, &vtype) < 0) {
                 fprintf(stderr, "[vtx] Resume STREAMON failed: %s\n", strerror(errno));
@@ -386,6 +735,7 @@ static void *vtx_stream_thread(void *arg) {
             force_idr_hdr = true;
             is_paused = false;
             first_frame = true;
+            warmup_left = 4;
             continue;
         }
 
@@ -461,6 +811,12 @@ static void *vtx_stream_thread(void *arg) {
             continue;
         }
 
+        if (warmup_left > 0) {
+            warmup_left--;
+            queue_v4l2_buf(ctx, idx);
+            continue;
+        }
+
         if (cap_cnt == 0) {
             fprintf(stderr, "[vtx] first DQBUF ok (idx=%u)\n", idx);
         }
@@ -500,6 +856,13 @@ static void *vtx_stream_thread(void *arg) {
             }
 
             if (ptr && len > 0) {
+                MppBuffer pkt_buf = mpp_packet_get_buffer(packet);
+                int pkt_fd = pkt_buf ? mpp_buffer_get_fd(pkt_buf) : -1;
+                if (pkt_fd >= 0) {
+                    struct dma_buf_sync s_sync = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
+                    xioctl(pkt_fd, DMA_BUF_IOCTL_SYNC, &s_sync);
+                }
+
                 const uint8_t *u8 = (const uint8_t *)ptr;
                 const uint8_t *send_hdr = NULL;
                 size_t send_hdr_len = 0;
@@ -521,6 +884,10 @@ static void *vtx_stream_thread(void *arg) {
                 }
 
                 int tx_bytes = bulk_write_frame(ctx, send_hdr, send_hdr_len, u8, len);
+                if (pkt_fd >= 0) {
+                    struct dma_buf_sync s_sync = { .flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ };
+                    xioctl(pkt_fd, DMA_BUF_IOCTL_SYNC, &s_sync);
+                }
                 if (frame_cnt < 2) {
                     fprintf(stderr, "[vtx] pkt frm=%u part=%d eoi=%d len=%zu hdr=%zu tx=%d\n",
                             frame_cnt, partition, eoi, len, send_hdr_len, tx_bytes);
@@ -547,7 +914,6 @@ static void *vtx_stream_thread(void *arg) {
             queue_v4l2_buf(ctx, idx);
         }
     }
-
     usb_aio_deinit();
     return NULL;
 }
@@ -559,6 +925,8 @@ static void cleanup_pipeline(VtxContext *ctx) {
         close(ctx->v4l2_fd);
         ctx->v4l2_fd = -1;
     }
+
+    isp_stop_devices(ctx);
 
     if (ctx->ref_cfg) {
         mpp_enc_ref_cfg_deinit(&ctx->ref_cfg);
@@ -765,8 +1133,9 @@ static int start_pipeline(VtxContext *ctx) {
     }
     mpp_packet_deinit(&hdr_pkt);
 
-    /* Configure sensor exposure BEFORE stream start */
+    /* Configure sensor exposure & ISP params/stats BEFORE stream start */
     configure_sensor_exposure();
+    isp_start_devices(ctx);
 
     enum v4l2_buf_type type = ctx->buf_type;
     if (xioctl(ctx->v4l2_fd, VIDIOC_STREAMON, &type) < 0) goto fail;
@@ -810,8 +1179,13 @@ int main(void) {
 
     VtxContext ctx;
     memset(&ctx, 0, sizeof(ctx));
-    ctx.v4l2_fd = -1;
-    ctx.ep1_fd = -1;
+    ctx.v4l2_fd   = -1;
+    ctx.ep1_fd    = -1;
+    ctx.params_fd = -1;
+    ctx.stats_fd  = -1;
+    pthread_mutex_init(&ctx.isp_lock, NULL);
+    atomic_init(&ctx.ae_reinit, false);
+
     ctx.wake_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (ctx.wake_efd < 0) {
         fprintf(stderr, "Fatal: eventfd failed: %s\n", strerror(errno));
@@ -927,6 +1301,10 @@ int main(void) {
             fprintf(stderr, next_paused
                     ? ">>> VTX PAUSED: Stopping camera stream <<<\n"
                     : ">>> VTX RESUMED: Restarting camera stream & requesting IDR <<<\n");
+        }
+
+        if (!atomic_load(&ctx.want_paused)) {
+            ae_stats_step(&ctx);
         }
     }
 

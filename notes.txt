@@ -430,6 +430,7 @@ dmesg | tail -n 30
 systemctl restart rkaiq_3A_server
 
 journalctl -u luckfox-vtx -f
+journalctl -u luckfox-tracker -f
 
 
 
@@ -496,9 +497,21 @@ bitbake -R /tmp/rv1106-kernel-6.12.conf virtual/kernel
 killall luckfox_tracker
 bitbake luckfox-tracker
 bitbake luckfox-tracker -c compile -f && bitbake luckfox-tracker
-scp ~/OrbStack/rv1106g3/home/hspencer/rv2/build/tmp/work/cortexa7t2hf-neon-vfpv4-oe-linux-gnueabi/luckfox-tracker/*/image/usr/bin/luckfox_tracker root@192.168.1.100:/tmp/luckfox_tracker
 ssh root@192.168.1.100 "killall click_echo luckfox_tracker 2>/dev/null; /tmp/luckfox_tracker"
 
 
 scp ~/OrbStack/rv1106g3/home/hspencer/rv2/build/tmp/work/cortexa7t2hf-neon-vfpv4-oe-linux-gnueabi/click-echo/*/image/usr/bin/click_echo root@192.168.1.100:/tmp/click_echo
-scp ~/OrbStack/rv1106g3/home/hspencer/rv2/build/tmp/work/cortexa7t2hf-neon-vfpv4-oe-linux-gnueabi/luckfox-tracker/*/image/usr/bin/luckfox_tracker root@192.168.1.100:/tmp/luckfox_tracker
+scp ~/OrbStack/rv1106g3/home/hspencer/rv2/build/tmp/work/cortexa7t2hf-neon-vfpv4-oe-linux-gnueabi/luckfox-tracker/*/image/usr/bin/luckfox_tracker root@192.168.1.100:/usr/bin/luckfox_tracker
+
+
+
+
+sudo mkdir -p /etc/ssh/sshd_config.d
+
+printf '%s\n' \
+    '# Avoid low-priority QoS marking for SSH traffic' \
+    'IPQoS cs0 cs0' |
+    sudo tee /etc/ssh/sshd_config.d/00-ipqos.conf
+
+sudo sshd -t &&
+sudo sshd -T | grep '^ipqos'

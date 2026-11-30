@@ -8,6 +8,7 @@ Type=simple
 ExecStart=/usr/bin/luckfox_tracker
 Restart=always
 RestartSec=2
+Nice=-5
 
 [Install]
 WantedBy=multi-user.target

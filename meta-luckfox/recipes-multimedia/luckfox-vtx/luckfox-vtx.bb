@@ -8,6 +8,8 @@ RDEPENDS:${PN} = "rockchip-rkaiq-server luckfox-iqfiles"
 
 SRC_URI = " \
     file://vtx.c \
+    file://isp32_imx462_blob.h \
+    file://linux \
     file://luckfox-vtx.service \
 "
 
@@ -22,6 +24,8 @@ CFLAGS:append:arm = " -fno-tree-vectorize -mno-unaligned-access"
 
 do_compile() {
     ${CC} ${CFLAGS} ${LDFLAGS} \
+        -I${S} \
+        -I${THISDIR}/files \
         -I${STAGING_INCDIR} \
         -I${STAGING_INCDIR}/rockchip \
         ${S}/vtx.c \

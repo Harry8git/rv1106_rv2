@@ -22,6 +22,10 @@
 #include <rga/im2d.h>
 #include <rga/rga.h>
 
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 /* ---------------- Configuration ---------------- */
 #define CAM_DEV         "/dev/video11"
 #define DMA_HEAP_DEV    "/dev/rk_dma_heap/rk-dma-heap-cma"
@@ -40,6 +44,10 @@
 
 #define TPL_SIZE        16      // Tight 16x16 core for far targets & fast CPU
 #define RAW_PATCH_SIZE  32      // 32x32 buffer for 3-scale probing
+#define HIST_LEN        5       // Holds t, t-1, t-2, t-3, t-4 (80 KB in L2)
+#define NUM_RAYS        36      // 36-ray Polar Silhouette Contour
+
+#define SYS_HEAP_DEV    "/dev/dma_heap/cma"
 
 static volatile sig_atomic_t g_quit = 0;
 static void on_sig(int sig) { (void)sig; g_quit = 1; }
@@ -115,6 +123,13 @@ static inline rga_buffer_t rga_wrap_img(const dma_img_t *img) {
     return wrapbuffer_fd_t(img->fd, img->w, img->h, img->stride, img->h, RK_FORMAT_YCbCr_420_SP);
 }
 
+static inline rga_buffer_t rga_wrap_y400(const dma_img_t *img) {
+    if (img->rga_h) {
+        return wrapbuffer_handle_t(img->rga_h, img->w, img->h, img->stride, img->h, RK_FORMAT_YCbCr_400);
+    }
+    return wrapbuffer_fd_t(img->fd, img->w, img->h, img->stride, img->h, RK_FORMAT_YCbCr_400);
+}
+
 static void dmabuf_sync_cpu(int fd, bool start) {
     struct dma_buf_sync s = {
         .flags = (start ? DMA_BUF_SYNC_START : DMA_BUF_SYNC_END) | DMA_BUF_SYNC_READ
@@ -125,6 +140,7 @@ static void dmabuf_sync_cpu(int fd, bool start) {
 /* ---------------- Camera + RGA Session ---------------- */
 typedef struct {
     int       heap_fd;
+    int       sys_heap_fd;
     int       v4l2_fd;
     uint32_t  buf_type;
     dma_img_t cam[CAM_BUFS];
@@ -165,6 +181,7 @@ static void stop_capture(capture_ctx_t *c) {
         free_cma_img(&c->wide[i]);
         free_cma_img(&c->roi[i]);
     }
+    if (c->sys_heap_fd >= 0) { close(c->sys_heap_fd); c->sys_heap_fd = -1; }
     if (c->heap_fd >= 0) { close(c->heap_fd); c->heap_fd = -1; }
     c->active = false;
     fprintf(stderr, "[tracker] Paused: /dev/video11 closed, CMA freed (0%% load)\n");
@@ -174,6 +191,11 @@ static int start_capture(capture_ctx_t *c) {
     if (c->active) return 0;
     c->heap_fd = open(DMA_HEAP_DEV, O_RDWR | O_CLOEXEC);
     if (c->heap_fd < 0) { perror("open dma_heap"); return -1; }
+
+    c->sys_heap_fd = open(SYS_HEAP_DEV, O_RDWR | O_CLOEXEC);
+    if (c->sys_heap_fd < 0) {
+        perror("open sys_heap (falling back to CMA)");
+    }
 
     c->v4l2_fd = open(CAM_DEV, O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (c->v4l2_fd < 0) { perror("open video11"); goto fail; }
@@ -214,11 +236,12 @@ static int start_capture(capture_ctx_t *c) {
             perror("alloc cam"); goto fail;
         }
     }
+    int work_heap = (c->sys_heap_fd >= 0) ? c->sys_heap_fd : c->heap_fd;
     for (int i = 0; i < 2; i++) {
-        if (alloc_cma_nv12(c->heap_fd, &c->wide[i], WIDE_W, WIDE_H, WIDE_W, 0) < 0) {
+        if (alloc_cma_nv12(work_heap, &c->wide[i], WIDE_W, WIDE_H, WIDE_W, 0) < 0) {
             perror("alloc wide"); goto fail;
         }
-        if (alloc_cma_nv12(c->heap_fd, &c->roi[i],  ROI_W,  ROI_H,  ROI_W,  0) < 0) {
+        if (alloc_cma_nv12(work_heap, &c->roi[i],  ROI_W,  ROI_H,  ROI_W,  0) < 0) {
             perror("alloc roi"); goto fail;
         }
     }
@@ -236,7 +259,8 @@ static int start_capture(capture_ctx_t *c) {
 
     c->ping = 0;
     c->active = true;
-    fprintf(stderr, "[tracker] Active: /dev/video11 1080p NV12 + cached RGA handles (stride=%d)\n", stride);
+    fprintf(stderr, "[tracker] Active: /dev/video11 1080p NV12 + cached RGA handles (stride=%d, work=%s)\n",
+            stride, (c->sys_heap_fd >= 0) ? "cached-sys" : "uncached-cma");
     return 0;
 
 fail:
@@ -260,34 +284,54 @@ static inline float sample_bilinear(const uint8_t *img, int w, int h, float x, f
 static bool lk_track_point(const uint8_t *prev, const uint8_t *curr, int w, int h,
                            float px, float py, float *cx, float *cy, int win_r) {
     float x = *cx, y = *cy;
-    if (px < win_r + 1 || px >= w - win_r - 1 || py < win_r + 1 || py >= h - win_r - 1) return false;
+    int ipx = (int)px, ipy = (int)py;
+    if (ipx < win_r + 1 || ipx >= w - win_r - 1 || ipy < win_r + 1 || ipy >= h - win_r - 1) return false;
+    if (win_r > 5) return false;
 
+    float ix_arr[121], iy_arr[121], prev_arr[121];
     float gxx = 0, gxy = 0, gyy = 0;
+    int n = 0;
+
     for (int dy = -win_r; dy <= win_r; dy++) {
-        const uint8_t *r0 = prev + ((int)py + dy) * w + (int)px;
+        const uint8_t *r0 = prev + (ipy + dy) * w + ipx;
         for (int dx = -win_r; dx <= win_r; dx++) {
             float ix = 0.5f * ((float)r0[dx + 1] - (float)r0[dx - 1]);
             float iy = 0.5f * ((float)r0[dx + w] - (float)r0[dx - w]);
+            ix_arr[n]   = ix;
+            iy_arr[n]   = iy;
+            prev_arr[n] = (float)r0[dx];
             gxx += ix * ix; gxy += ix * iy; gyy += iy * iy;
+            n++;
         }
     }
     float det = gxx * gyy - gxy * gxy;
     if (det < 200.0f) return false;
+    float inv_det = 1.0f / det;
 
     for (int it = 0; it < 4; it++) {
         if (x < win_r + 1 || x >= w - win_r - 1 || y < win_r + 1 || y >= h - win_r - 1) return false;
+        int ix0 = (int)x, iy0 = (int)y;
+        int fx_q = (int)((x - ix0) * 256.0f + 0.5f);
+        int fy_q = (int)((y - iy0) * 256.0f + 0.5f);
+        int w00 = (256 - fx_q) * (256 - fy_q);
+        int w10 = fx_q * (256 - fy_q);
+        int w01 = (256 - fx_q) * fy_q;
+        int w11 = fx_q * fy_q;
+
         float bx = 0, by = 0;
+        int k = 0;
         for (int dy = -win_r; dy <= win_r; dy++) {
-            const uint8_t *r0 = prev + ((int)py + dy) * w + (int)px;
-            for (int dx = -win_r; dx <= win_r; dx++) {
-                float ix = 0.5f * ((float)r0[dx + 1] - (float)r0[dx - 1]);
-                float iy = 0.5f * ((float)r0[dx + w] - (float)r0[dx - w]);
-                float it_diff = sample_bilinear(curr, w, h, x + dx, y + dy) - (float)r0[dx];
-                bx += ix * it_diff; by += iy * it_diff;
+            const uint8_t *cp = curr + (iy0 + dy) * w + ix0;
+            for (int dx = -win_r; dx <= win_r; dx++, k++) {
+                const uint8_t *p = cp + dx;
+                int cur_q16 = w00 * p[0] + w10 * p[1] + w01 * p[w] + w11 * p[w + 1];
+                float it_diff = (float)cur_q16 * (1.0f / 65536.0f) - prev_arr[k];
+                bx += ix_arr[k] * it_diff;
+                by += iy_arr[k] * it_diff;
             }
         }
-        float vx = (gyy * bx - gxy * by) / det;
-        float vy = (gxx * by - gxy * bx) / det;
+        float vx = (gyy * bx - gxy * by) * inv_det;
+        float vy = (gxx * by - gxy * bx) * inv_det;
         x -= vx; y -= vy;
         if (vx * vx + vy * vy < 0.02f) break;
     }
@@ -314,6 +358,22 @@ static bool solve_3pt_affine(const float sx[3], const float sy[3],
     return true;
 }
 
+static inline void compose_affine(const float A[6], const float B[6], float out[6]) {
+    out[0] = A[0]*B[0] + A[1]*B[3];
+    out[1] = A[0]*B[1] + A[1]*B[4];
+    out[2] = A[0]*B[2] + A[1]*B[5] + A[2];
+    out[3] = A[3]*B[0] + A[4]*B[3];
+    out[4] = A[3]*B[1] + A[4]*B[4];
+    out[5] = A[3]*B[2] + A[4]*B[5] + A[5];
+}
+
+static inline void invert_affine(const float M[6], float iM[6]) {
+    float det = M[0]*M[4] - M[1]*M[3];
+    float id = (fabsf(det) > 1e-4f) ? (1.0f / det) : 1.0f;
+    iM[0] =  M[4]*id; iM[1] = -M[1]*id; iM[2] = (M[1]*M[5] - M[4]*M[2])*id;
+    iM[3] = -M[3]*id; iM[4] =  M[0]*id; iM[5] = (M[3]*M[2] - M[0]*M[5])*id;
+}
+
 static void estimate_wide_gmc(const uint8_t *w_prev, const uint8_t *w_curr,
                               float tgt_x_1080, float tgt_y_1080, float tgt_r_1080,
                               float M_1080[6], float *out_scale) {
@@ -324,12 +384,12 @@ static void estimate_wide_gmc(const uint8_t *w_prev, const uint8_t *w_curr,
     const float sx_scale = (float)CAM_W / WIDE_W;
     const float sy_scale = (float)CAM_H / WIDE_H;
 
-    float px_pts[24], py_pts[24], cx_pts[24], cy_pts[24];
+    float px_pts[15], py_pts[15], cx_pts[15], cy_pts[15];
     int n_pts = 0, still_pts = 0;
-    int cell_w = WIDE_W / 6, cell_h = WIDE_H / 4;
+    int cell_w = WIDE_W / 5, cell_h = WIDE_H / 3;
 
-    for (int gy = 0; gy < 4; gy++) {
-        for (int gx = 0; gx < 6; gx++) {
+    for (int gy = 0; gy < 3; gy++) {
+        for (int gx = 0; gx < 5; gx++) {
             int x0 = gx * cell_w + 10, x1 = (gx + 1) * cell_w - 10;
             int y0 = gy * cell_h + 10, y1 = (gy + 1) * cell_h - 10;
             int best_x = -1, best_y = -1;
@@ -366,13 +426,13 @@ static void estimate_wide_gmc(const uint8_t *w_prev, const uint8_t *w_curr,
             }
         }
     }
-    if (n_pts < 6 || (still_pts * 2 >= n_pts)) return;
+    if (n_pts < 5 || (still_pts * 2 >= n_pts)) return;
 
     int best_inliers = -1;
     float best_M[6] = {1, 0, 0, 0, 1, 0};
     uint32_t rng = 0x12345678u;
 
-    for (int it = 0; it < 30; it++) {
+    for (int it = 0; it < 20; it++) {
         int i0 = (rng = rng * 1664525u + 1013904223u) % n_pts;
         int i1 = (rng = rng * 1664525u + 1013904223u) % n_pts;
         int i2 = (rng = rng * 1664525u + 1013904223u) % n_pts;
@@ -407,29 +467,37 @@ static void estimate_wide_gmc(const uint8_t *w_prev, const uint8_t *w_curr,
     }
 }
 
-/* ---------------- Weighted 16x16 Template + Fast SAD/NCC ---------------- */
+/* ---------------- Weighted 16x16 Core + Ray Tables ---------------- */
 static float g_win_w[TPL_SIZE * TPL_SIZE];
 static float g_win_sum = 0.0f;
+static float g_ray_cos[NUM_RAYS];
+static float g_ray_sin[NUM_RAYS];
 
-static void init_template_weights(void) {
+static void init_tables(void) {
     if (g_win_sum > 0.0f) return;
     float sum = 0.0f;
     for (int y = 0; y < TPL_SIZE; y++) {
         for (int x = 0; x < TPL_SIZE; x++) {
-            // 2.0x weight on inner 8x8 core for tiny far objects; 1.0x on border
+            // Proven v4 weighting: 2.0x on inner 8x8 core, 1.0x on outer ring
             float w = (x >= 4 && x < 12 && y >= 4 && y < 12) ? 2.0f : 1.0f;
             g_win_w[y * TPL_SIZE + x] = w;
             sum += w;
         }
     }
     g_win_sum = sum;
+    for (int k = 0; k < NUM_RAYS; k++) {
+        float ang = (2.0f * (float)M_PI * k) / NUM_RAYS;
+        g_ray_cos[k] = cosf(ang);
+        g_ray_sin[k] = sinf(ang);
+    }
 }
 
 typedef struct {
-    float   w_centered[TPL_SIZE * TPL_SIZE]; // w_i * (T_i - T_mean)
+    float   w_centered[TPL_SIZE * TPL_SIZE];
+    float   mean;
     float   norm;
     uint8_t u8[TPL_SIZE * TPL_SIZE];
-    int     u8_mean_64;                      // mean of 8x8 subsampled points
+    int     u8_mean_64;
     bool    valid;
 } fast_tpl_t;
 
@@ -439,7 +507,14 @@ typedef struct {
     float    cx, cy;
     float    vx, vy;
     float    radius;
-    im_rect  prev_crop;
+    float    rays[NUM_RAYS];
+
+    // 5-frame ROI ring buffer (t, t-1, t-2, t-3, t-4) for Multi-Lag Motion
+    uint8_t  hist_y[HIST_LEN][ROI_W * ROI_H];
+    im_rect  hist_crop[HIST_LEN];
+    float    hist_M[HIST_LEN][6]; // M_{slot-1 -> slot}
+    int      hist_head;           // Index of most recent stored frame
+    int      hist_count;
 
     fast_tpl_t tpl_dyn;
     fast_tpl_t tpl_key;
@@ -452,15 +527,23 @@ typedef struct {
     bool     has_chroma;
     float    ref_u, ref_v;
     float    mot_area_ema;
+    float    prev_ncc;
 } tracker_state_t;
+
+static void push_roi_history(tracker_state_t *ts, const uint8_t *roi_y, im_rect crop, const float M_1080[6]) {
+    ts->hist_head = (ts->hist_head + 1) % HIST_LEN;
+    memcpy(ts->hist_y[ts->hist_head], roi_y, ROI_W * ROI_H);
+    ts->hist_crop[ts->hist_head] = crop;
+    memcpy(ts->hist_M[ts->hist_head], M_1080, 6 * sizeof(float));
+    if (ts->hist_count < HIST_LEN) ts->hist_count++;
+}
 
 static void build_tpl_from_u8(const uint8_t patch[TPL_SIZE * TPL_SIZE], fast_tpl_t *out) {
     memcpy(out->u8, patch, TPL_SIZE * TPL_SIZE);
     float wsum = 0.0f;
-    for (int i = 0; i < TPL_SIZE * TPL_SIZE; i++) {
-        wsum += g_win_w[i] * (float)patch[i];
-    }
+    for (int i = 0; i < TPL_SIZE * TPL_SIZE; i++) wsum += g_win_w[i] * (float)patch[i];
     float mean = wsum / g_win_sum;
+    out->mean = mean;
     float n2 = 0.0f;
     for (int i = 0; i < TPL_SIZE * TPL_SIZE; i++) {
         float d = (float)patch[i] - mean;
@@ -471,8 +554,8 @@ static void build_tpl_from_u8(const uint8_t patch[TPL_SIZE * TPL_SIZE], fast_tpl
     out->valid = (out->norm > 25.0f);
 
     int s64 = 0;
-    for (int y = 0; y < TPL_SIZE; y += 2)
-        for (int x = 0; x < TPL_SIZE; x += 2)
+    for (int y = 4; y < 12; y++)
+        for (int x = 4; x < 12; x++)
             s64 += patch[y * TPL_SIZE + x];
     out->u8_mean_64 = s64 >> 6;
 }
@@ -512,25 +595,44 @@ static void resample_tpl_from_raw(const uint8_t raw[RAW_PATCH_SIZE * RAW_PATCH_S
 }
 
 static float eval_weighted_ncc(const fast_tpl_t *t, const uint8_t *roi, int x0, int y0) {
-    float swc = 0.0f, swcc = 0.0f, dot = 0.0f;
+    uint32_t s1_c = 0, s1_cc = 0, s1_ct = 0;
+    uint32_t s2_c = 0, s2_cc = 0, s2_ct = 0;
+
     for (int y = 0; y < TPL_SIZE; y++) {
-        const uint8_t *row = roi + (y0 + y) * ROI_W + x0;
-        const float *wrow = g_win_w + y * TPL_SIZE;
-        const float *trow = t->w_centered + y * TPL_SIZE;
+        const uint8_t *row  = roi + (y0 + y) * ROI_W + x0;
+        const uint8_t *trow = t->u8 + y * TPL_SIZE;
+        uint32_t rc = 0, rcc = 0, rct = 0;
         for (int x = 0; x < TPL_SIZE; x++) {
-            float c = (float)row[x];
-            float wc = wrow[x] * c;
-            swc += wc;
-            swcc += wc * c;
-            dot += c * trow[x];
+            uint32_t c = row[x];
+            rc  += c;
+            rcc += c * c;
+            rct += c * trow[x];
+        }
+        s1_c += rc; s1_cc += rcc; s1_ct += rct;
+
+        if (y >= 4 && y < 12) {
+            uint32_t ic = 0, icc = 0, ict = 0;
+            for (int x = 4; x < 12; x++) {
+                uint32_t c = row[x];
+                ic  += c;
+                icc += c * c;
+                ict += c * trow[x];
+            }
+            s2_c += ic; s2_cc += icc; s2_ct += ict;
         }
     }
-    float var = swcc - (swc * swc) / g_win_sum;
+
+    uint32_t swc  = s1_c + s2_c;
+    uint32_t swcc = s1_cc + s2_cc;
+    uint32_t swct = s1_ct + s2_ct;
+    uint64_t var_num = (uint64_t)swcc * 320ULL - (uint64_t)swc * (uint64_t)swc;
+    float var = (float)var_num * (1.0f / 320.0f);
     if (var < 10.0f) return -1.0f;
+
+    float dot = (float)swct - t->mean * (float)swc;
     return dot / (sqrtf(var) * t->norm);
 }
 
-// Ultra-fast: 8x8 subsampled Zero-Mean Integer SAD -> Top 4 + pred -> exact Weighted NCC + 3x3 fine!
 static float search_fast_ncc(const fast_tpl_t *t, const uint8_t *roi,
                              float pred_u, float pred_v, int search_r,
                              float *out_u, float *out_v) {
@@ -549,17 +651,18 @@ static float search_fast_ncc(const fast_tpl_t *t, const uint8_t *roi,
             int x0 = cx0 + dx;
             if (x0 < 0 || x0 + TPL_SIZE > ROI_W) continue;
 
+            // Contiguous 8x8 inner core SAD (64 pixels, zero thin-edge aliasing)
             int csum = 0;
-            for (int y = 0; y < TPL_SIZE; y += 2) {
+            for (int y = 4; y < 12; y++) {
                 const uint8_t *row = roi + (y0 + y) * ROI_W + x0;
-                for (int x = 0; x < TPL_SIZE; x += 2) csum += row[x];
+                for (int x = 4; x < 12; x++) csum += row[x];
             }
             int dc = (csum >> 6) - t->u8_mean_64;
             int sad = 0;
-            for (int y = 0; y < TPL_SIZE; y += 2) {
+            for (int y = 4; y < 12; y++) {
                 const uint8_t *row = roi + (y0 + y) * ROI_W + x0;
                 const uint8_t *trow = t->u8 + y * TPL_SIZE;
-                for (int x = 0; x < TPL_SIZE; x += 2) {
+                for (int x = 4; x < 12; x++) {
                     int d = (int)row[x] - (int)trow[x] - dc;
                     sad += (d < 0) ? -d : d;
                 }
@@ -579,7 +682,6 @@ static float search_fast_ncc(const fast_tpl_t *t, const uint8_t *roi,
 
     float best_ncc = -1.0f;
     int best_x = cx0, best_y = cy0;
-    // Check predicted spot + Top 4 SAD peaks
     if (cx0 >= 0 && cy0 >= 0 && cx0 + TPL_SIZE <= ROI_W && cy0 + TPL_SIZE <= ROI_H) {
         best_ncc = eval_weighted_ncc(t, roi, cx0, cy0);
     }
@@ -589,7 +691,6 @@ static float search_fast_ncc(const fast_tpl_t *t, const uint8_t *roi,
         if (ncc > best_ncc) { best_ncc = ncc; best_x = top_x[k]; best_y = top_y[k]; }
     }
 
-    // Fine 1-px 3x3 polish
     int fx0 = best_x, fy0 = best_y;
     for (int dy = -1; dy <= 1; dy++) {
         int y0 = fy0 + dy;
@@ -665,9 +766,22 @@ static im_rect compute_adaptive_crop(float cx, float cy, float radius) {
     return (im_rect){ x0, y0, size, size };
 }
 
-static void process_target_roi(tracker_state_t *ts, const uint8_t *roi_prev, const uint8_t *roi_curr,
-                               im_rect curr_crop, const float M_1080[6], float bg_scale,
-                               int *out_mode, float *out_ncc) {
+typedef struct {
+    double ncc_ms;
+    double mot_ms;
+    double lk_ms;
+    double rays_ms;
+    double scale_ms;
+} roi_prof_t;
+
+static void process_target_roi(tracker_state_t *ts, const uint8_t *roi_curr, im_rect curr_crop,
+                               const float M_1080[6], float bg_scale,
+                               int *out_mode, float *out_ncc, roi_prof_t *prof) {
+    double t_a = now_ms();
+    int prev_slot = ts->hist_head;
+    const uint8_t *roi_prev = ts->hist_y[prev_slot];
+    im_rect prev_crop = ts->hist_crop[prev_slot];
+
     // Rescale T_key if crop changed modestly since keyframe
     if (ts->tpl_key.valid && ts->key_scaled_w != curr_crop.width && ts->key_crop_w > 0) {
         float ratio = (float)curr_crop.width / (float)ts->key_crop_w;
@@ -684,9 +798,15 @@ static void process_target_roi(tracker_state_t *ts, const uint8_t *roi_prev, con
     float pred_u = clampf((pred_1080_x - curr_crop.x) * inv_scale, 10.0f, ROI_W - 10.0f);
     float pred_v = clampf((pred_1080_y - curr_crop.y) * inv_scale, 10.0f, ROI_H - 10.0f);
 
-    // 1. Fast SAD -> Weighted NCC Search on T_dyn (T_key only checked at spot or on re-acquire!)
+    double t_ncc0 = now_ms();
+
+    // 1. Fast SAD -> Weighted NCC Search on T_dyn
     float dyn_u = pred_u, dyn_v = pred_v;
-    float dyn_ncc = search_fast_ncc(&ts->tpl_dyn, roi_curr, pred_u, pred_v, 22, &dyn_u, &dyn_v);
+    int sr = (ts->prev_ncc > 0.65f) ? 10 : 22;
+    float dyn_ncc = search_fast_ncc(&ts->tpl_dyn, roi_curr, pred_u, pred_v, sr, &dyn_u, &dyn_v);
+    if (sr < 22 && dyn_ncc < 0.62f) {
+        dyn_ncc = search_fast_ncc(&ts->tpl_dyn, roi_curr, pred_u, pred_v, 22, &dyn_u, &dyn_v);
+    }
     float key_ncc = 0.0f;
 
     int ku0 = (int)roundf(dyn_u) - TPL_SIZE / 2;
@@ -695,7 +815,6 @@ static void process_target_roi(tracker_state_t *ts, const uint8_t *roi_prev, con
         key_ncc = eval_weighted_ncc(&ts->tpl_key, roi_curr, ku0, kv0);
     }
 
-    // If T_dyn dipped, search wider with T_key to recover
     if (dyn_ncc < 0.52f && ts->tpl_key.valid) {
         float ku = pred_u, kv = pred_v;
         float kn = search_fast_ncc(&ts->tpl_key, roi_curr, ROI_W * 0.5f, ROI_H * 0.5f, 44, &ku, &kv);
@@ -704,77 +823,214 @@ static void process_target_roi(tracker_state_t *ts, const uint8_t *roi_prev, con
         }
     }
 
-    // 2. Local Motion Residual (bounded around target, ZERO expf() calls!)
-    float det = M_1080[0]*M_1080[4] - M_1080[1]*M_1080[3];
-    float id = (fabsf(det) > 1e-4f) ? (1.0f / det) : 1.0f;
-    float iM[6] = {
-         M_1080[4]*id, -M_1080[1]*id, (M_1080[1]*M_1080[5] - M_1080[4]*M_1080[2])*id,
-        -M_1080[3]*id,  M_1080[0]*id, (M_1080[3]*M_1080[2] - M_1080[0]*M_1080[5])*id
-    };
-    float prev_inv_scale = (float)ROI_W / ts->prev_crop.width;
+    double t_mot0 = now_ms();
+    if (prof) prof->ncc_ms += t_mot0 - t_ncc0;
+
+    // 2. Multi-Lag Warped Motion (m1 for fast movers, m4 fallback ONLY for slow movers)
+    float iM1[6], iM4[6];
+    invert_affine(M_1080, iM1);
+    float prev_inv_scale = (float)ROI_W / prev_crop.width;
+    float curr_scale = (float)curr_crop.width / (float)ROI_W;
+
+    // Pre-compose ROI(curr) -> 1080p -> 1080p(prev) -> ROI(prev) into a single Q16.16 affine transform
+    float sc1 = curr_scale * prev_inv_scale;
+    int32_t a0 = (int32_t)lroundf((iM1[0] * sc1) * 65536.0f);
+    int32_t a1 = (int32_t)lroundf((iM1[1] * sc1) * 65536.0f);
+    int32_t a2 = (int32_t)lroundf(((iM1[0] * curr_crop.x + iM1[1] * curr_crop.y + iM1[2] - prev_crop.x) * prev_inv_scale) * 65536.0f);
+    int32_t a3 = (int32_t)lroundf((iM1[3] * sc1) * 65536.0f);
+    int32_t a4 = (int32_t)lroundf((iM1[4] * sc1) * 65536.0f);
+    int32_t a5 = (int32_t)lroundf(((iM1[3] * curr_crop.x + iM1[4] * curr_crop.y + iM1[5] - prev_crop.y) * prev_inv_scale) * 65536.0f);
+
+    bool has_lag4 = (ts->hist_count >= HIST_LEN);
+    int lag4_slot = (ts->hist_head + 2) % HIST_LEN;
+    const uint8_t *roi_lag4 = ts->hist_y[lag4_slot];
+    im_rect lag4_crop = ts->hist_crop[lag4_slot];
+    float lag4_inv_scale = (float)ROI_W / lag4_crop.width;
+    int32_t b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0;
+
+    if (has_lag4) {
+        float M4[6], tmp[6];
+        int s1 = ts->hist_head;
+        int s2 = (ts->hist_head + 4) % HIST_LEN;
+        int s3 = (ts->hist_head + 3) % HIST_LEN;
+        compose_affine(M_1080, ts->hist_M[s1], tmp);
+        compose_affine(tmp, ts->hist_M[s2], M4);
+        compose_affine(M4, ts->hist_M[s3], tmp);
+        invert_affine(tmp, iM4);
+
+        float sc4 = curr_scale * lag4_inv_scale;
+        b0 = (int32_t)lroundf((iM4[0] * sc4) * 65536.0f);
+        b1 = (int32_t)lroundf((iM4[1] * sc4) * 65536.0f);
+        b2 = (int32_t)lroundf(((iM4[0] * curr_crop.x + iM4[1] * curr_crop.y + iM4[2] - lag4_crop.x) * lag4_inv_scale) * 65536.0f);
+        b3 = (int32_t)lroundf((iM4[3] * sc4) * 65536.0f);
+        b4 = (int32_t)lroundf((iM4[4] * sc4) * 65536.0f);
+        b5 = (int32_t)lroundf(((iM4[3] * curr_crop.x + iM4[4] * curr_crop.y + iM4[5] - lag4_crop.y) * lag4_inv_scale) * 65536.0f);
+    }
+
+    static uint8_t mot_map[ROI_W * ROI_H];
+    static int8_t  gx_map[ROI_W * ROI_H];
+    static int8_t  gy_map[ROI_W * ROI_H];
 
     const uint8_t *uv_curr = roi_curr + (ROI_W * ROI_H);
-    float r_roi = clampf(ts->radius * inv_scale, 7.0f, 42.0f);
+    float r_roi = clampf(ts->radius * inv_scale, 7.0f, 44.0f);
     float gate_u = (dyn_ncc > 0.55f) ? dyn_u : pred_u;
     float gate_v = (dyn_ncc > 0.55f) ? dyn_v : pred_v;
-    float max_r  = r_roi * 1.45f + 10.0f;
+    float max_r  = r_roi * 1.55f + 10.0f;
     float r2_max = max_r * max_r;
-    float inv_r2 = 1.0f / r2_max;
 
     int u_min = (int)fmaxf(2.0f, gate_u - max_r);
     int u_max = (int)fminf((float)(ROI_W - 3), gate_u + max_r);
     int v_min = (int)fmaxf(2.0f, gate_v - max_r);
     int v_max = (int)fminf((float)(ROI_H - 3), gate_v + max_r);
 
-    double mot_sum_x = 0, mot_sum_y = 0, mot_mass = 0;
-    int local_mot_px = 0, outer_mot_px = 0;
+    int span_w = u_max - u_min + 1;
+    if (span_w > 0) {
+        for (int v = v_min; v <= v_max; v++) {
+            memset(&mot_map[v * ROI_W + u_min], 0, (size_t)span_w);
+            memset(&gx_map[v * ROI_W + u_min],  0, (size_t)span_w);
+            memset(&gy_map[v * ROI_W + u_min],  0, (size_t)span_w);
+        }
+    }
+
+    int32_t gate_u_q1    = (int32_t)lroundf(gate_u * 2.0f);
+    int32_t gate_v_q1    = (int32_t)lroundf(gate_v * 2.0f);
+    int32_t r2_max_q2    = (int32_t)(r2_max * 4.0f);
+    int32_t r2_core_q2   = (int32_t)((r_roi * r_roi + 64.0f) * 4.0f);
+    int32_t inv_r2_q16   = (int32_t)((64.0f * 65536.0f) / r2_max);
+    int     ref_u_i      = (int)lroundf(ts->ref_u);
+    int     ref_v_i      = (int)lroundf(ts->ref_v);
+
+    int32_t m1_sx_i = 0, m1_sy_i = 0, m1_mass_i = 0;
+    int m1_px = 0, outer_mot_px = 0;
 
     for (int v = v_min; v <= v_max; v++) {
-        float y1080 = curr_crop.y + v / inv_scale;
-        float dv = (float)v - gate_v;
-        for (int u = u_min; u <= u_max; u++) {
-            float du = (float)u - gate_u;
-            float d2 = du * du + dv * dv;
-            if (d2 >= r2_max) continue;
+        int32_t dv_q1  = (v << 1) - gate_v_q1;
+        int32_t dv2_q2 = dv_q1 * dv_q1;
+        int32_t pu_q   = a0 * u_min + a1 * v + a2;
+        int32_t pv_q   = a3 * u_min + a4 * v + a5;
+        const uint8_t *uv_row = uv_curr + (v >> 1) * ROI_W;
 
-            float x1080 = curr_crop.x + u / inv_scale;
+        for (int u = u_min; u <= u_max; u++, pu_q += a0, pv_q += a3) {
+            int32_t du_q1 = (u << 1) - gate_u_q1;
+            int32_t d2_q2 = du_q1 * du_q1 + dv2_q2;
+            if (d2_q2 >= r2_max_q2) continue;
+
             const uint8_t *p = roi_curr + v * ROI_W + u;
-            int gx = (int)p[1] - (int)p[-1];
-            int gy = (int)p[ROI_W] - (int)p[-ROI_W];
+            int gx = ((int)p[1] - (int)p[-1]) >> 1;
+            int gy = ((int)p[ROI_W] - (int)p[-ROI_W]) >> 1;
+            gx_map[v * ROI_W + u] = (int8_t)(gx < -127 ? -127 : (gx > 127 ? 127 : gx));
+            gy_map[v * ROI_W + u] = (int8_t)(gy < -127 ? -127 : (gy > 127 ? 127 : gy));
             int gmag = (gx < 0 ? -gx : gx) + (gy < 0 ? -gy : gy);
 
-            float px1080 = iM[0]*x1080 + iM[1]*y1080 + iM[2];
-            float py1080 = iM[3]*x1080 + iM[4]*y1080 + iM[5];
-            float pu = (px1080 - ts->prev_crop.x) * prev_inv_scale;
-            float pv = (py1080 - ts->prev_crop.y) * prev_inv_scale;
+            int ix = pu_q >> 16, iy = pv_q >> 16;
+            if (ix < 1 || ix >= ROI_W - 2 || iy < 1 || iy >= ROI_H - 2) continue;
 
-            if (pu >= 1 && pu < ROI_W - 2 && pv >= 1 && pv < ROI_H - 2) {
-                float clean = fabsf((float)p[0] - sample_bilinear(roi_prev, ROI_W, ROI_H, pu, pv))
-                              - 0.35f * (float)gmag - 12.0f;
-                if (clean > 0.0f) {
-                    float c_w = 1.0f;
-                    if (ts->has_chroma) {
-                        int uv_i = (v >> 1) * ROI_W + (u & ~1);
-                        float du_c = uv_curr[uv_i] - ts->ref_u;
-                        float dv_c = uv_curr[uv_i + 1] - ts->ref_v;
-                        float duv2 = du_c * du_c + dv_c * dv_c;
-                        c_w = (duv2 < 900.0f) ? (1.0f - duv2 * (1.0f / 900.0f)) : 0.05f;
-                    }
-                    float w = clean * c_w * (1.0f - d2 * inv_r2);
-                    if (d2 < (r_roi * r_roi + 64.0f)) {
-                        mot_sum_x += u * w;
-                        mot_sum_y += v * w;
-                        mot_mass  += w;
-                        if (w > 2.0f) local_mot_px++;
-                    } else if (clean > 6.0f) {
-                        outer_mot_px++; // Motion in surrounding ring (potential decoy entering)
-                    }
-                }
+            int fx = (pu_q >> 8) & 0xFF;
+            int fy = (pv_q >> 8) & 0xFF;
+            const uint8_t *rp = roi_prev + iy * ROI_W + ix;
+            int v0 = ((int)rp[0] << 8) + fx * ((int)rp[1] - (int)rp[0]);
+            int v1 = ((int)rp[ROI_W] << 8) + fx * ((int)rp[ROI_W + 1] - (int)rp[ROI_W]);
+            int pred_q4 = (v0 + ((fy * (v1 - v0)) >> 8) + 8) >> 4;
+            int diff_q4 = ((int)p[0] << 4) - pred_q4;
+            if (diff_q4 < 0) diff_q4 = -diff_q4;
+
+            int c1_q4 = diff_q4 - ((166 * gmag) >> 4) - 160;
+            if (c1_q4 <= 0) continue;
+
+            int c_w_q8 = 256;
+            if (ts->has_chroma) {
+                int uv_i = (u & ~1);
+                int du_c = (int)uv_row[uv_i]     - ref_u_i;
+                int dv_c = (int)uv_row[uv_i + 1] - ref_v_i;
+                int duv2 = du_c * du_c + dv_c * dv_c;
+                c_w_q8 = (duv2 < 900) ? (256 - ((duv2 * 73) >> 8)) : 13;
+            }
+            int val_q4 = (c1_q4 * c_w_q8) >> 8;
+            int val_u8 = val_q4 >> 4;
+            mot_map[v * ROI_W + u] = (uint8_t)(val_u8 > 255 ? 255 : val_u8);
+
+            int sp_w_q8 = 256 - ((d2_q2 * inv_r2_q16) >> 16);
+            int32_t w_q2 = (val_q4 * sp_w_q8) >> 10; // Q2
+            if (d2_q2 < r2_core_q2) {
+                m1_sx_i += u * w_q2;
+                m1_sy_i += v * w_q2;
+                m1_mass_i += w_q2;
+                if (w_q2 > 8) m1_px++;
+            } else if (c1_q4 > 96) {
+                outer_mot_px++;
             }
         }
     }
 
-    // 3. Tight 3x3 Internal LK Flow (9 points, fast!)
+    double m1_mass = (double)m1_mass_i * 0.25;
+    bool   use_m1  = (m1_px >= 10 && m1_mass > 120.0);
+
+    int32_t m4_sx_i = 0, m4_sy_i = 0, m4_mass_i = 0;
+    int m4_px = 0;
+    if (!use_m1 && has_lag4) {
+        int32_t b0_2 = b0 * 2, b3_2 = b3 * 2;
+        for (int v = v_min; v <= v_max; v += 2) {
+            int32_t dv_q1  = (v << 1) - gate_v_q1;
+            int32_t dv2_q2 = dv_q1 * dv_q1;
+            int32_t qu_q   = b0 * u_min + b1 * v + b2;
+            int32_t qv_q   = b3 * u_min + b4 * v + b5;
+            const uint8_t *uv_row = uv_curr + (v >> 1) * ROI_W;
+
+            for (int u = u_min; u <= u_max; u += 2, qu_q += b0_2, qv_q += b3_2) {
+                int32_t du_q1 = (u << 1) - gate_u_q1;
+                int32_t d2_q2 = du_q1 * du_q1 + dv2_q2;
+                if (d2_q2 >= r2_core_q2) continue;
+
+                int qx = qu_q >> 16, qy = qv_q >> 16;
+                if (qx < 1 || qx >= ROI_W - 2 || qy < 1 || qy >= ROI_H - 2) continue;
+
+                const uint8_t *p = roi_curr + v * ROI_W + u;
+                int gx = ((int)p[1] - (int)p[-1]) >> 1;
+                int gy = ((int)p[ROI_W] - (int)p[-ROI_W]) >> 1;
+                int gmag = (gx < 0 ? -gx : gx) + (gy < 0 ? -gy : gy);
+
+                int fx = (qu_q >> 8) & 0xFF;
+                int fy = (qv_q >> 8) & 0xFF;
+                const uint8_t *rq = roi_lag4 + qy * ROI_W + qx;
+                int v0 = ((int)rq[0] << 8) + fx * ((int)rq[1] - (int)rq[0]);
+                int v1 = ((int)rq[ROI_W] << 8) + fx * ((int)rq[ROI_W + 1] - (int)rq[ROI_W]);
+                int pred_q4 = (v0 + ((fy * (v1 - v0)) >> 8) + 8) >> 4;
+                int diff_q4 = ((int)p[0] << 4) - pred_q4;
+                if (diff_q4 < 0) diff_q4 = -diff_q4;
+
+                int c4_q4 = diff_q4 - (12 * gmag) - 224;
+                if (c4_q4 <= 0) continue;
+
+                int c_w_q8 = 256;
+                if (ts->has_chroma) {
+                    int uv_i = (u & ~1);
+                    int du_c = (int)uv_row[uv_i]     - ref_u_i;
+                    int dv_c = (int)uv_row[uv_i + 1] - ref_v_i;
+                    int duv2 = du_c * du_c + dv_c * dv_c;
+                    c_w_q8 = (duv2 < 900) ? (256 - ((duv2 * 73) >> 8)) : 13;
+                }
+                int sp_w_q8 = 256 - ((d2_q2 * inv_r2_q16) >> 16);
+                int32_t w4_q2 = (((c4_q4 * c_w_q8) >> 8) * sp_w_q8) >> 10;
+                m4_sx_i += u * w4_q2;
+                m4_sy_i += v * w4_q2;
+                m4_mass_i += w4_q2;
+                if (w4_q2 > 8) m4_px++;
+            }
+        }
+    }
+
+    double m4_mass   = (double)m4_mass_i; // stride-2 (4x area) cancels Q2 (/4)
+    bool   use_m4    = (!use_m1 && m4_px >= 3 && m4_mass > 160.0);
+    bool   is_moving = (use_m1 || use_m4);
+    int    local_mot_px = use_m1 ? m1_px : (m4_px * 4);
+    double mot_sum_x = use_m1 ? ((double)m1_sx_i * 0.25) : (double)m4_sx_i;
+    double mot_sum_y = use_m1 ? ((double)m1_sy_i * 0.25) : (double)m4_sy_i;
+    double mot_mass  = use_m1 ? m1_mass : m4_mass;
+
+    double t_lk0 = now_ms();
+    if (prof) prof->mot_ms += t_lk0 - t_mot0;
+
+    // 3. Tight 3x3 Internal LK Flow
     float step = clampf(r_roi * 0.45f, 2.5f, 6.0f);
     float vx_sum = 0, vy_sum = 0;
     int   lk_ok = 0;
@@ -782,8 +1038,8 @@ static void process_target_roi(tracker_state_t *ts, const uint8_t *roi_prev, con
         for (int gx = -1; gx <= 1; gx++) {
             float tx1080 = ts->cx + (gx * step) / inv_scale;
             float ty1080 = ts->cy + (gy * step) / inv_scale;
-            float pu = (tx1080 - ts->prev_crop.x) * prev_inv_scale;
-            float pv = (ty1080 - ts->prev_crop.y) * prev_inv_scale;
+            float pu = (tx1080 - prev_crop.x) * prev_inv_scale;
+            float pv = (ty1080 - prev_crop.y) * prev_inv_scale;
             float cu = gate_u + gx * step, cv = gate_v + gy * step;
             if (lk_track_point(roi_prev, roi_curr, ROI_W, ROI_H, pu, pv, &cu, &cv, 3)) {
                 float bg_u = (M_1080[0]*tx1080 + M_1080[1]*ty1080 + M_1080[2] - curr_crop.x) * inv_scale;
@@ -794,10 +1050,10 @@ static void process_target_roi(tracker_state_t *ts, const uint8_t *roi_prev, con
         }
     }
 
-    // 4. Anti-Decoy & Rotation/Scale Fusion
-    bool area_spike = (ts->mot_area_ema > 20.0f) && ((float)(local_mot_px + outer_mot_px) > ts->mot_area_ema * 2.6f)
-                      && (outer_mot_px > local_mot_px);
-    bool is_moving  = (local_mot_px >= 10 && mot_mass > 140.0);
+    // 4. Anti-Decoy + Rotation/Scale Fusion
+    bool area_spike = (ts->mot_area_ema > 20.0f) &&
+                      ((float)(local_mot_px + outer_mot_px) > ts->mot_area_ema * 2.6f) &&
+                      (outer_mot_px > local_mot_px);
     bool decoy_hit  = false;
     bool chroma_ok  = check_chroma_match(ts, roi_curr, dyn_u, dyn_v);
 
@@ -834,8 +1090,8 @@ static void process_target_roi(tracker_state_t *ts, const uint8_t *roi_prev, con
             decoy_hit = true;
             new_u = dyn_u; new_v = dyn_v;
         } else if (dyn_ncc > 0.58f) {
-            new_u = 0.72f * dyn_u + 0.28f * mot_u;
-            new_v = 0.72f * dyn_v + 0.28f * mot_v;
+            new_u = 0.75f * dyn_u + 0.25f * mot_u;
+            new_v = 0.75f * dyn_v + 0.25f * mot_v;
         } else {
             new_u = mot_u; new_v = mot_v;
         }
@@ -855,7 +1111,43 @@ static void process_target_roi(tracker_state_t *ts, const uint8_t *roi_prev, con
         if (!decoy_hit && dyn_ncc > 0.62f && chroma_ok) allow_dyn_update = true;
     }
 
-    // 5. Fast 3-Scale Probe on T_dyn (drives close <-> far crop scaling)
+    double t_ray0 = now_ms();
+    if (prof) prof->lk_ms += t_ray0 - t_lk0;
+
+    // 5. Motion-Gated 36-Ray Silhouette (radius estimation only; edges gated by motion!)
+    if (use_m1 && !decoy_hit) {
+        int rmax = (int)clampf(r_roi * 1.5f + 8.0f, 10.0f, 48.0f);
+        float r_sum = 0.0f;
+        for (int k = 0; k < NUM_RAYS; k++) {
+            float ca = g_ray_cos[k], sa = g_ray_sin[k];
+            float best_r = ts->rays[k];
+            float best_sc = -1e9f;
+            for (int r = 4; r <= rmax; r++) {
+                int u = (int)(new_u + ca * r + 0.5f);
+                int v = (int)(new_v + sa * r + 0.5f);
+                if (u <= u_min || u >= u_max || v <= v_min || v >= v_max) break;
+                int uo = (int)(new_u + ca * (r + 3) + 0.5f);
+                int vo = (int)(new_v + sa * (r + 3) + 0.5f);
+                float m_in  = (float)mot_map[v * ROI_W + u];
+                float m_out = (uo >= u_min && uo <= u_max && vo >= v_min && vo <= v_max)
+                              ? (float)mot_map[vo * ROI_W + uo] : 0.0f;
+                // Only let edges score where motion actually exists!
+                float edge_n = (m_in > 3.0f)
+                    ? fabsf((float)gx_map[v * ROI_W + u] * ca + (float)gy_map[v * ROI_W + u] * sa) : 0.0f;
+                float sc = (m_in - 1.3f * m_out) + 0.35f * edge_n - 0.50f * fabsf((float)r - ts->rays[k]);
+                if (sc > best_sc) { best_sc = sc; best_r = (float)r; }
+            }
+            ts->rays[k] = 0.75f * ts->rays[k] + 0.25f * best_r;
+            r_sum += ts->rays[k];
+        }
+        float contour_r = clampf((r_sum / NUM_RAYS) / inv_scale, 7.0f, 420.0f);
+        ts->radius = 0.90f * ts->radius + 0.10f * contour_r;
+    }
+
+    double t_scl0 = now_ms();
+    if (prof) prof->rays_ms += t_scl0 - t_ray0;
+
+    // 6. Fast 3-Scale Probe on T_dyn (handles close <-> far even when stopped!)
     int px0 = (int)roundf(new_u) - TPL_SIZE / 2;
     int py0 = (int)roundf(new_v) - TPL_SIZE / 2;
     if (ts->tpl_dyn.valid && !decoy_hit && px0 >= 0 && py0 >= 0 && px0 + TPL_SIZE <= ROI_W && py0 + TPL_SIZE <= ROI_H) {
@@ -867,11 +1159,11 @@ static void process_target_roi(tracker_state_t *ts, const uint8_t *roi_prev, con
         float ncc_114 = s_tpl.valid ? eval_weighted_ncc(&s_tpl, roi_curr, px0, py0) : -1.0f;
 
         if (ncc_114 > ncc_100 + 0.018f && ncc_114 > ncc_088) {
-            ts->radius = clampf(ts->radius * 1.04f, 8.0f, 420.0f);
+            ts->radius = clampf(ts->radius * 1.04f, 7.0f, 420.0f);
         } else if (ncc_088 > ncc_100 + 0.018f && ncc_088 > ncc_114) {
-            ts->radius = clampf(ts->radius * 0.96f, 8.0f, 420.0f);
+            ts->radius = clampf(ts->radius * 0.96f, 7.0f, 420.0f);
         } else if (bg_scale != 1.0f) {
-            ts->radius = clampf(ts->radius * bg_scale, 8.0f, 420.0f);
+            ts->radius = clampf(ts->radius * bg_scale, 7.0f, 420.0f);
         }
     }
 
@@ -879,7 +1171,6 @@ static void process_target_roi(tracker_state_t *ts, const uint8_t *roi_prev, con
         capture_tpl_roi(roi_curr, new_u, new_v, &ts->tpl_dyn);
         copy_raw_patch(roi_curr, new_u, new_v, ts->dyn_raw);
 
-        // Refresh T_key when crop scaled by >=1.35x or every ~45 frames of strong lock
         ts->frames_since_key++;
         bool scale_changed = (ts->key_crop_w > 0) &&
             (curr_crop.width >= ts->key_crop_w * 1.35f || curr_crop.width <= ts->key_crop_w * 0.74f);
@@ -904,8 +1195,12 @@ static void process_target_roi(tracker_state_t *ts, const uint8_t *roi_prev, con
     ts->cx = clampf(new_cx, 4.0f, CAM_W - 4.0f);
     ts->cy = clampf(new_cy, 4.0f, CAM_H - 4.0f);
 
+    if (prof) prof->scale_ms += now_ms() - t_scl0;
+
     *out_mode = decoy_hit ? 2 : (is_moving ? 1 : 0);
     *out_ncc  = dyn_ncc;
+
+    ts->prev_ncc = dyn_ncc;
 }
 
 static void send_target_udp(int sock, const struct sockaddr_in *tx, float cx, float cy, bool visible) {
@@ -922,8 +1217,7 @@ static void send_target_udp(int sock, const struct sockaddr_in *tx, float cx, fl
 int main(void) {
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
-    nice(5); // Yield CPU priority to vtx & arduplane
-    init_template_weights();
+    init_tables();
 
     int udp = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
     struct sockaddr_in rx_addr = {
@@ -937,14 +1231,20 @@ int main(void) {
         return 1;
     }
 
-    capture_ctx_t cap = { .heap_fd = -1, .v4l2_fd = -1 };
     tracker_state_t ts = {0};
 
-    fprintf(stderr, "[tracker v4] Ready & Sleeping (0%% CPU) waiting for Mac click on UDP %d...\n", UDP_RX_PORT);
+    fprintf(stderr, "[tracker v5] Ready & Sleeping (0%% CPU) waiting for Mac click on UDP %d...\n", UDP_RX_PORT);
+
+    static uint8_t s_wide_y[2][WIDE_W * WIDE_H];
+    static uint8_t s_roi_nv12[ROI_W * ROI_H * 3 / 2];
 
     uint32_t frm_cnt = 0;
     double   last_log_ms = now_ms();
-    double   sum_rga_ms = 0, sum_cpu_ms = 0;
+    double   sum_rgaw_ms = 0, sum_rgar_ms = 0;
+    double   sum_copy_ms = 0, sum_gmc_ms = 0;
+    roi_prof_t sum_prof = {0};
+
+    capture_ctx_t cap = { .heap_fd = -1, .sys_heap_fd = -1, .v4l2_fd = -1 };
 
     while (!g_quit) {
         struct pollfd pfds[2];
@@ -977,8 +1277,13 @@ int main(void) {
                     ts.tracking = true;
                     ts.cx = ((float)raw_x / 65535.0f) * CAM_W;
                     ts.cy = ((float)raw_y / 65535.0f) * CAM_H;
-                    ts.radius = 14.0f; // Tighter initial lock for far targets
+                    ts.radius = 12.0f;
+                    for (int k = 0; k < NUM_RAYS; k++) ts.rays[k] = 12.0f;
                     fprintf(stderr, "[tracker] Click locked at (%.1f, %.1f) in 1080p\n", ts.cx, ts.cy);
+                    last_log_ms = now_ms();
+                    frm_cnt = 0;
+                    sum_rgaw_ms = sum_rgar_ms = sum_copy_ms = sum_gmc_ms = 0;
+                    memset(&sum_prof, 0, sizeof(sum_prof));
                 }
             }
         }
@@ -1001,7 +1306,7 @@ int main(void) {
 
         double t0 = now_ms();
 
-        /* 3. RGA Hardware Pass 1 (Wide GMC 480x272) + Pass 2 (Adaptive Target ROI 128x128) */
+        /* 3. RGA Hardware Pass 1 (Wide) + Pass 2 (ROI) */
         rga_buffer_t src_rga  = rga_wrap_img(&cap.cam[idx]);
         rga_buffer_t wide_rga = rga_wrap_img(&cap.wide[cur]);
         rga_buffer_t roi_rga  = rga_wrap_img(&cap.roi[cur]);
@@ -1011,44 +1316,79 @@ int main(void) {
         im_rect drect     = { 0, 0, ROI_W, ROI_H };
         im_rect prect     = {0};
 
-        imresize_t(src_rga, wide_rga, 0, 0, IM_INTERP_DEFAULT, 1);
-        improcess(src_rga, roi_rga, pat, curr_crop, drect, prect, IM_SYNC);
+        static bool use_y400 = true;
+        IM_STATUS st_w = IM_STATUS_SUCCESS;
+        if (use_y400) {
+            st_w = imresize_t(rga_wrap_y400(&cap.cam[idx]), rga_wrap_y400(&cap.wide[cur]),
+                            0, 0, IM_INTERP_DEFAULT, 1);
+            if (st_w != IM_STATUS_SUCCESS) {
+                fprintf(stderr, "[tracker] Y400 imresize failed (%d: %s), falling back to NV12\n",
+                        st_w, imStrError(st_w));
+                use_y400 = false;
+            }
+        }
+        if (!use_y400) {
+            imresize_t(src_rga, wide_rga, 0, 0, IM_INTERP_DEFAULT, 1);
+        }
 
-        qbuf_cam(&cap, (uint32_t)idx);
         double t1 = now_ms();
+        improcess(src_rga, roi_rga, pat, curr_crop, drect, prect, IM_SYNC);
+        qbuf_cam(&cap, (uint32_t)idx);
+        double t2 = now_ms();
 
-        /* 4. CPU Cache Sync & Vision Core */
+        /* 4. Sync Cache (Zero-Copy on /dev/dma_heap/system, Fallback memcpy on CMA) */
         dmabuf_sync_cpu(cap.wide[cur].fd, true);
         dmabuf_sync_cpu(cap.roi[cur].fd,  true);
 
+        const uint8_t *wide_cur_y = cap.wide[cur].map;
+        const uint8_t *wide_prv_y = cap.wide[prv].map;
+        const uint8_t *roi_cur    = cap.roi[cur].map;
+
+        if (cap.sys_heap_fd < 0) {
+            memcpy(s_wide_y[cur], cap.wide[cur].map, WIDE_W * WIDE_H);
+            memcpy(s_roi_nv12,    cap.roi[cur].map,  ROI_W * ROI_H * 3 / 2);
+            dmabuf_sync_cpu(cap.wide[cur].fd, false);
+            dmabuf_sync_cpu(cap.roi[cur].fd,  false);
+            wide_cur_y = s_wide_y[cur];
+            wide_prv_y = s_wide_y[prv];
+            roi_cur    = s_roi_nv12;
+        }
+        double t3 = now_ms();
+
         int   trk_mode  = 0;
         float ncc_score = 0.0f;
+        float M_1080[6] = { 1, 0, 0, 0, 1, 0 }, bg_scale = 1.0f;
+        double t_gmc = t3;
+
         if (!ts.has_prev) {
             float inv_s = (float)ROI_W / curr_crop.width;
             float u0 = (ts.cx - curr_crop.x) * inv_s;
             float v0 = (ts.cy - curr_crop.y) * inv_s;
-            capture_tpl_roi(cap.roi[cur].map, u0, v0, &ts.tpl_dyn);
-            copy_raw_patch(cap.roi[cur].map, u0, v0, ts.dyn_raw);
+            capture_tpl_roi(roi_cur, u0, v0, &ts.tpl_dyn);
+            copy_raw_patch(roi_cur, u0, v0, ts.dyn_raw);
             ts.tpl_key = ts.tpl_dyn;
             memcpy(ts.key_raw, ts.dyn_raw, sizeof(ts.key_raw));
             ts.key_crop_w = curr_crop.width;
             ts.key_scaled_w = curr_crop.width;
-            capture_chroma_sig(&ts, cap.roi[cur].map, u0, v0);
-            ts.prev_crop = curr_crop;
+            capture_chroma_sig(&ts, roi_cur, u0, v0);
             ts.has_prev = true;
         } else {
-            float M_1080[6], bg_scale = 1.0f;
-            estimate_wide_gmc(cap.wide[prv].map, cap.wide[cur].map, ts.cx, ts.cy, ts.radius, M_1080, &bg_scale);
-            process_target_roi(&ts, cap.roi[prv].map, cap.roi[cur].map, curr_crop, M_1080, bg_scale, &trk_mode, &ncc_score);
-            ts.prev_crop = curr_crop;
+            estimate_wide_gmc(wide_prv_y, wide_cur_y, ts.cx, ts.cy, ts.radius, M_1080, &bg_scale);
+            t_gmc = now_ms();
+            process_target_roi(&ts, roi_cur, curr_crop, M_1080, bg_scale, &trk_mode, &ncc_score, &sum_prof);
         }
+        push_roi_history(&ts, roi_cur, curr_crop, M_1080);
 
-        dmabuf_sync_cpu(cap.wide[cur].fd, false);
-        dmabuf_sync_cpu(cap.roi[cur].fd,  false);
+        if (cap.sys_heap_fd >= 0) {
+            dmabuf_sync_cpu(cap.wide[cur].fd, false);
+            dmabuf_sync_cpu(cap.roi[cur].fd,  false);
+        }
+        double t4 = now_ms();
 
-        double t2 = now_ms();
-        sum_rga_ms += (t1 - t0);
-        sum_cpu_ms += (t2 - t1);
+        sum_rgaw_ms += (t1 - t0);
+        sum_rgar_ms += (t2 - t1);
+        sum_copy_ms += (t3 - t2);
+        sum_gmc_ms  += (t_gmc - t3);
         frm_cnt++;
         cap.ping = prv;
 
@@ -1057,14 +1397,22 @@ int main(void) {
             send_target_udp(udp, &tx_addr, ts.cx, ts.cy, true);
         }
 
-        if (t2 - last_log_ms >= 2000.0) {
-            double dt_s = (t2 - last_log_ms) / 1000.0;
+        if (t4 - last_log_ms >= 2000.0) {
+            double dt_s = (t4 - last_log_ms) / 1000.0;
+            double n = (double)frm_cnt;
             const char *mstr = (trk_mode == 2) ? "DCY" : (trk_mode == 1 ? "MOV" : "STP");
-            fprintf(stderr, "[tracker] %.1f fps | rga=%.2f ms cpu=%.2f ms | %s ncc=%.2f | pos=(%.0f,%.0f) r=%.0f crop=%d\n",
-                    frm_cnt / dt_s, sum_rga_ms / frm_cnt, sum_cpu_ms / frm_cnt,
-                    mstr, ncc_score, ts.cx, ts.cy, ts.radius, curr_crop.width);
-            frm_cnt = 0; sum_rga_ms = 0; sum_cpu_ms = 0;
-            last_log_ms = t2;
+            fprintf(stderr,
+                "[tracker] %.1f fps | rga=(w:%.2f r:%.2f) cp=%.2f gmc=%.2f | "
+                "roi=(ncc:%.2f mot:%.2f lk:%.2f ray:%.2f scl:%.2f) | %s ncc=%.2f pos=(%.0f,%.0f) r=%.0f\n",
+                frm_cnt / dt_s,
+                sum_rgaw_ms / n, sum_rgar_ms / n, sum_copy_ms / n, sum_gmc_ms / n,
+                sum_prof.ncc_ms / n, sum_prof.mot_ms / n, sum_prof.lk_ms / n,
+                sum_prof.rays_ms / n, sum_prof.scale_ms / n,
+                mstr, ncc_score, ts.cx, ts.cy, ts.radius);
+            frm_cnt = 0;
+            sum_rgaw_ms = sum_rgar_ms = sum_copy_ms = sum_gmc_ms = 0;
+            memset(&sum_prof, 0, sizeof(sum_prof));
+            last_log_ms = t4;
         }
     }
 
