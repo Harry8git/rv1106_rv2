@@ -363,36 +363,28 @@ static void isp_apply_color_tweaks(struct isp32_isp_params_cfg *cfg) {
      */
 
     /* Midpoint WB gains (between yellow-green 262/256 and pink 496/512) */
-    cfg->others.awb_gain_cfg.gain0_red     = 365;
+    cfg->others.awb_gain_cfg.gain0_red     = 340;
     cfg->others.awb_gain_cfg.gain0_green_r = 256;
     cfg->others.awb_gain_cfg.gain0_green_b = 256;
-    cfg->others.awb_gain_cfg.gain0_blue    = 395;
-    cfg->others.awb_gain_cfg.gain1_red     = 365;
+    cfg->others.awb_gain_cfg.gain0_blue    = 474;
+    cfg->others.awb_gain_cfg.gain1_red     = 340;
     cfg->others.awb_gain_cfg.gain1_green_r = 256;
     cfg->others.awb_gain_cfg.gain1_green_b = 256;
-    cfg->others.awb_gain_cfg.gain1_blue    = 395;
-    cfg->others.awb_gain_cfg.gain2_red     = 365;
+    cfg->others.awb_gain_cfg.gain1_blue    = 474;
+    cfg->others.awb_gain_cfg.gain2_red     = 340;
     cfg->others.awb_gain_cfg.gain2_green_r = 256;
     cfg->others.awb_gain_cfg.gain2_green_b = 256;
-    cfg->others.awb_gain_cfg.gain2_blue    = 395;
-    cfg->others.awb_gain_cfg.awb1_gain_r   = 365;
-    cfg->others.awb_gain_cfg.awb1_gain_gr  = 256;
-    cfg->others.awb_gain_cfg.awb1_gain_gb  = 256;
-    cfg->others.awb_gain_cfg.awb1_gain_b   = 395;
+    cfg->others.awb_gain_cfg.gain2_blue    = 474;
+    cfg->others.awb_gain_cfg.awb1_gain_r   = 320;
+    cfg->others.awb_gain_cfg.awb1_gain_gr  = 320;
+    cfg->others.awb_gain_cfg.awb1_gain_gb  = 320;
+    cfg->others.awb_gain_cfg.awb1_gain_b   = 320;
 
     /*
-     * 3. COLOR PROCESSING (cfg->others.cproc_cfg: 0..255, 128 = 1.0x neutral)
-     *    - sat:        saturation (128 = normal, 165 = +30% vivid, 192 = +50%)
-     *    - contrast:   contrast   (128 = normal)
-     *    - brightness: brightness (128 = normal)
-     *    - hue:        hue shift  (128 = normal)
-     */
-    if (cfg->others.cproc_cfg.sat < 128) {
-        cfg->others.cproc_cfg.sat = 165;
-    } else {
-        int s = (cfg->others.cproc_cfg.sat * 130) / 100;
-        cfg->others.cproc_cfg.sat = (uint8_t)(s > 220 ? 220 : s);
-    }
+    * COLOR PROCESSING
+    * Saturation
+    */
+    cfg->others.cproc_cfg.sat = 255;
 
     fprintf(stderr, "[isp] Init params: ens=0x%llx bls=(%d,%d,%d,%d) awb0=(r:%u gr:%u gb:%u b:%u) ccm_diag=(%d,%d,%d) cproc=(br:%u con:%u sat:%u hue:%u)\n",
             (unsigned long long)cfg->module_ens,
@@ -574,24 +566,26 @@ static void ae_stats_step(VtxContext *ctx) {
         b.type = V4L2_BUF_TYPE_META_CAPTURE;
         b.memory = V4L2_MEMORY_MMAP;
     }
+    bool diag_tick = ((s_diag++ % 10) == 0);
     if (got < 0 || got >= ctx->stats_cnt || !ctx->stats_maps[got]) {
         pthread_mutex_unlock(&ctx->isp_lock);
+        if (diag_tick) fprintf(stderr, "[ae-diag] no stats buf (got=%d cnt=%d errno=%d)\n", got, ctx->stats_cnt, errno);
         return;
     }
 
-    const struct rkisp32_lite_stat_buffer *st =
-        (const struct rkisp32_lite_stat_buffer *)ctx->stats_maps[got];
+    const struct rkisp32_isp_stat_buffer *st =
+        (const struct rkisp32_isp_stat_buffer *)ctx->stats_maps[got];
     uint32_t meas_type = st->meas_type;
 
-    /* Average center 9x9 blocks of 15x15 RAWAE3 hardware grid */
+    /* Average center 9x9 blocks of 15x15 RAWAE3 grid (R,B = 10-bit; G = 12-bit >> 2) */
     uint64_t sum_r = 0, sum_g = 0, sum_b = 0;
     int cnt = 0;
     for (int r = 3; r <= 11; r++) {
         for (int c = 3; c <= 11; c++) {
             int idx = r * 15 + c;
-            sum_r += st->params.rawae3.data[idx].channelr_xy;
-            sum_g += st->params.rawae3.data[idx].channelg_xy;
-            sum_b += st->params.rawae3.data[idx].channelb_xy;
+            sum_r += st->params.rawae3_0.data[idx].channelr_xy;
+            sum_g += (st->params.rawae3_0.data[idx].channelg_xy >> 2);
+            sum_b += st->params.rawae3_0.data[idx].channelb_xy;
             cnt++;
         }
     }
@@ -601,16 +595,21 @@ static void ae_stats_step(VtxContext *ctx) {
     };
     xioctl(ctx->stats_fd, VIDIOC_QBUF, &qb);
     pthread_mutex_unlock(&ctx->isp_lock);
-    if (cnt == 0 || meas_type == 0) return;
+    if (cnt == 0 || meas_type == 0) {
+        if (diag_tick) fprintf(stderr, "[ae-diag] invalid stats (cnt=%d meas_type=0x%x)\n", cnt, meas_type);
+        return;
+    }
 
     int avg_r = (int)(sum_r / (uint64_t)cnt);
     int avg_g = (int)(sum_g / (uint64_t)cnt);
     int avg_b = (int)(sum_b / (uint64_t)cnt);
-    if (avg_r == 0 && avg_g == 0 && avg_b == 0) return;
 
     if (s_exp < 0 || s_gain < 0) {
         int fd = open("/dev/v4l-subdev2", O_RDWR);
-        if (fd < 0) return;
+        if (fd < 0) {
+            if (diag_tick) fprintf(stderr, "[ae-diag] open subdev2 failed: %s\n", strerror(errno));
+            return;
+        }
         struct v4l2_control c1 = { .id = V4L2_CID_EXPOSURE, .value = 0 };
         struct v4l2_control c2 = { .id = V4L2_CID_ANALOGUE_GAIN, .value = 0 };
         s_exp  = (ioctl(fd, VIDIOC_G_CTRL, &c1) == 0) ? c1.value : 500;
@@ -620,20 +619,20 @@ static void ae_stats_step(VtxContext *ctx) {
         if (s_gain < 0) s_gain = 0; else if (s_gain > 90) s_gain = 90;
     }
 
-    /* 16-bit linear Bayer target (~20000 out of 65535 -> well-exposed after gamma) */
+    /* 10-bit linear Bayer target (~340 out of 1023 -> matches current good exposure) */
     int luma = (avg_r + avg_g + avg_b) / 3;
-    if ((s_diag++ % 30) == 0) {
-        fprintf(stderr, "[ae-diag] rawae3=(r:%d g:%d b:%d luma:%d) exp=%d gain=%d\n",
-                avg_r, avg_g, avg_b, luma, s_exp, s_gain);
+    if (diag_tick) {
+        fprintf(stderr, "[ae-diag] rawae3=(r:%d g:%d b:%d luma:%d meas=0x%x) exp=%d gain=%d\n",
+                avg_r, avg_g, avg_b, luma, meas_type, s_exp, s_gain);
     }
 
-    const int target = 20000;
-    if (luma >= 16500 && luma <= 24000) return; // deadband: no flicker
+    const int target = 340;
+    if (luma >= 280 && luma <= 410) return; // deadband: no flicker
 
     int next_exp = s_exp, next_gain = s_gain;
     int err_pct = ((target - luma) * 100) / target;
 
-    if (luma > 24000) {
+    if (luma > 410) {
         if (err_pct < -35) err_pct = -35;
         if (s_gain > 0) {
             int dg = (err_pct * 16) / 100;
@@ -669,10 +668,12 @@ static void ae_stats_step(VtxContext *ctx) {
             if (next_exp != s_exp) {
                 struct v4l2_control c = { .id = V4L2_CID_EXPOSURE, .value = next_exp };
                 if (ioctl(fd, VIDIOC_S_CTRL, &c) == 0) s_exp = next_exp;
+                else if (diag_tick) fprintf(stderr, "[ae-diag] set exp=%d failed: %s\n", next_exp, strerror(errno));
             }
             if (next_gain != s_gain) {
                 struct v4l2_control c = { .id = V4L2_CID_ANALOGUE_GAIN, .value = next_gain };
                 if (ioctl(fd, VIDIOC_S_CTRL, &c) == 0) s_gain = next_gain;
+                else if (diag_tick) fprintf(stderr, "[ae-diag] set gain=%d failed: %s\n", next_gain, strerror(errno));
             }
             close(fd);
         }
@@ -860,7 +861,7 @@ static void *vtx_stream_thread(void *arg) {
                 int pkt_fd = pkt_buf ? mpp_buffer_get_fd(pkt_buf) : -1;
                 if (pkt_fd >= 0) {
                     struct dma_buf_sync s_sync = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
-                    xioctl(pkt_fd, DMA_BUF_IOCTL_SYNC, &s_sync);
+                    xioctl(pkt_fd, DMA_BUF_IOCTL_SYNC, &s_sync); // eliminates the stale cache lines (cu_qp_delta errors),
                 }
 
                 const uint8_t *u8 = (const uint8_t *)ptr;
