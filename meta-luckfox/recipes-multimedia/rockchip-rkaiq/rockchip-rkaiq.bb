@@ -213,6 +213,7 @@ INHIBIT_UPDATERCD_BBCLASS = "${@oe.utils.conditional('VIRTUAL-RUNTIME_init_manag
 # disabled in the image.
 SYSTEMD_PACKAGES = "${PN}-server"
 SYSTEMD_SERVICE:${PN}-server = "rkaiq_3A_server.service"
+SYSTEMD_AUTO_ENABLE:${PN}-server = "disable"
 
 FILES:${PN}-dev = "${includedir}"
 FILES:${PN}-server = " \

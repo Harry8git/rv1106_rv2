@@ -423,7 +423,7 @@ top -d 1 | grep vtx
 
 systemctl stop luckfox-vtx.service
 systemctl start luckfox-vtx.service
-
+systemctl stop ardupilot.service
 
 dmesg | tail -n 30
 
@@ -515,3 +515,55 @@ printf '%s\n' \
 
 sudo sshd -t &&
 sudo sshd -T | grep '^ipqos'
+
+
+
+
+~/smw-press right
+~/smw-press a
+
+./stop-goldenballoon.sh
+~/select-goldenballoon-build.sh mru
+./start-goldenballoon.sh
+
+./stop-goldenballoon.sh
+~/select-goldenballoon-build.sh hash-index
+./start-goldenballoon.sh
+
+
+
+
+
+
+
+cd /home/pi/games/GTStaticRecomp || exit 1
+export SDL_VIDEODRIVER=kmsdrm SDL_AUDIODRIVER=alsa
+./gt.opt3 "Gran Turismo (USA) (v1.1).cue" --scale 1 --no-pgxp --widescreen --profile --keys "800:start:12,1000:start:12,1200:start:12,1400:cross:12,1600:cross:12,1800:cross:12,2000:cross:12,2200:cross:12,2400:cross:12,2600:cross:12" >/tmp/gt6.log 2>&1 &
+GTPID=$!
+sudo perf record -F 499 -p $GTPID -o /tmp/gt6.data -- sleep 20 2>&1 | tail -1
+echo "=== SCREEN ==="; grep -E 'renderer:|output size|display' /tmp/gt6.log
+echo "=== CONVERT SPLIT ==="; grep 'convert loop' /tmp/gt6.log | tail -8
+echo "=== FRAME ==="; grep 'ms/frame: emu' /tmp/gt6.log | tail -4 | cut -c1-175
+echo "=== BY LIBRARY ==="; sudo perf report -i /tmp/gt6.data --no-children --sort dso --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | head -8
+echo "=== BY FUNCTION ==="; sudo perf report -i /tmp/gt6.data --no-children --sort dso,symbol --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | cut -c1-130 | head -14
+
+
+
+cd /home/pi/games/GranTurismo2 || exit 1
+rm -f settings.toml
+export SDL_VIDEODRIVER=kmsdrm SDL_KMSDRM_DEVICE_INDEX=0 SDL_KMSDRM_REQUIRE_DRM_MASTER=1 SDL_AUDIODRIVER=alsa
+export PSX_ICACHE=0 PSX_IDLE_SKIP=0 PSX_INTERNAL_RESOLUTION=native
+
+./GranTurismo2_Recompiled --renderer software >/tmp/gt2_sw2.log 2>&1 &
+GT2PID=$!
+sleep 60
+sudo perf record -F 499 -p $GT2PID -o /tmp/gt2_sw2.data -- sleep 15 2>&1 | tail -1
+kill $GT2PID
+sleep 1
+
+echo "=== LOG ==="
+tail -25 /tmp/gt2_sw2.log | cut -c1-140
+echo "=== REPORT ==="
+grep -E '"frame"|"disp_native"|"disp_interp"|"last_func_addr"' psx_last_run_report.json
+echo "=== BY FUNCTION ==="
+sudo perf report -i /tmp/gt2_sw2.data --no-children --sort dso,symbol --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | cut -c1-130 | head -18

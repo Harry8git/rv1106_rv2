@@ -622,17 +622,19 @@ static void ae_stats_step(VtxContext *ctx) {
     /* 10-bit linear Bayer target (~340 out of 1023 -> matches current good exposure) */
     int luma = (avg_r + avg_g + avg_b) / 3;
     if (diag_tick) {
-        fprintf(stderr, "[ae-diag] rawae3=(r:%d g:%d b:%d luma:%d meas=0x%x) exp=%d gain=%d\n",
-                avg_r, avg_g, avg_b, luma, meas_type, s_exp, s_gain);
+        // fprintf(stderr, "[ae-diag] rawae3=(r:%d g:%d b:%d luma:%d meas=0x%x) exp=%d gain=%d\n",
+        //         avg_r, avg_g, avg_b, luma, meas_type, s_exp, s_gain);
     }
 
-    const int target = 340;
-    if (luma >= 280 && luma <= 410) return; // deadband: no flicker
+    const int target = 240; /* Change ONLY this number: lower = darker (e.g. 220-260), higher = brighter */
+    const int lo = (target * 85) / 100;
+    const int hi = (target * 118) / 100;
+    if (luma >= lo && luma <= hi) return; // deadband: no flicker
 
     int next_exp = s_exp, next_gain = s_gain;
     int err_pct = ((target - luma) * 100) / target;
 
-    if (luma > 410) {
+    if (luma > hi) {
         if (err_pct < -35) err_pct = -35;
         if (s_gain > 0) {
             int dg = (err_pct * 16) / 100;
